@@ -49,6 +49,20 @@ npm run demo       # no hardware? run against the built-in HEOS simulator
   a one-tap favourite button while radio is playing.
 - The play queue: reorderable numbering, tap to jump, swipe-free remove, clear, and save-as-playlist.
 
+**Announce tab**
+
+Something the HEOS app does not do: say something to the house.
+
+- **Type it, record it, or pick a file.** Typed text is spoken by a voice on the machine running
+  this app; a recording is captured in the browser; a file can be any WAV, MP3, M4A or FLAC — a door
+  chime, say.
+- **Choose the outputs.** Tick any set of rooms. A group counts as one output, because a grouped
+  room cannot play something its group is not playing.
+- **Each room is put back afterwards.** Its volume and mute are restored, and whatever was playing
+  — a queue track, a radio station, a line input — starts again. A room that was silent stays
+  silent. A **Stop** button cuts an announcement short and restores every room at once.
+- Optionally play at a set volume, so a room turned down low still hears it.
+
 A mini player sits above the tab bar on the other tabs. Everything updates live over a WebSocket fed
 by HEOS change events — volume changed on the speaker's own buttons shows up here immediately.
 
@@ -100,9 +114,80 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_MOCK_FALLBACK` | `1` | Use the simulator when discovery finds nothing |
 | `HEOS_DISCOVERY_TIMEOUT` | `5000` | How long to listen for SSDP replies, in ms |
 | `HEOS_USERNAME` / `HEOS_PASSWORD` | — | HEOS account, signed in on connect to unlock services |
+| `HEOS_PUBLIC_URL` | derived | Origin the *speakers* fetch announcement audio from, e.g. `http://192.168.1.20:3000` |
+| `HEOS_TTS_ENGINE` | `auto` | `auto`, `say`, `espeak`, `sapi`, `command`, `tone`, or `none` |
+| `HEOS_TTS_VOICE` | — | Voice name passed to the speech engine |
+| `HEOS_TTS_COMMAND` | — | Your own speech command; see [Announcements](#announcements) |
 
 Credentials are only ever sent to the speaker over the local `sign_in` command; nothing is stored on
 disk.
+
+## Announcements
+
+HEOS has no "announce" command. What it has is `browse/play_stream?url=…`, which makes a player
+fetch an audio file over HTTP and play it — in place of whatever it was doing. So an announcement is
+a small transaction, run for each chosen output:
+
+1. **Snapshot** what is playing, the play state, volume and mute.
+2. **Interrupt**: set the announcement volume and tell the player to play the clip, which this
+   server hosts for a minute under a random name.
+3. **Wait** for the clip to finish.
+4. **Restore** volume and mute first — so resumed music is never too loud — then the music.
+
+### Getting a voice
+
+Typed announcements need a speech engine on the machine running this app. Nothing is sent to a cloud
+service.
+
+| Platform | Engine | Setup |
+| --- | --- | --- |
+| macOS | `say` | built in |
+| Windows | SAPI, through PowerShell | built in |
+| Linux | eSpeak NG | `sudo apt install espeak-ng` |
+
+Pick a voice with `HEOS_TTS_VOICE` (`Samantha`, `en-gb`, …). For a better voice than those, point
+`HEOS_TTS_COMMAND` at anything that reads text from the file named by `$HEOS_TTS_TEXT_FILE` and
+writes a WAV to `$HEOS_TTS_OUTPUT` — [Piper](https://github.com/rhasspy/piper), for instance:
+
+```bash
+HEOS_TTS_COMMAND='piper --model en_US-lessac-medium --output_file "$HEOS_TTS_OUTPUT" < "$HEOS_TTS_TEXT_FILE"' npm start
+```
+
+The text always reaches the engine through that file, never on a command line, so nothing typed into
+the app can be read as an option or as shell syntax. With no engine at all, recording and audio
+files still work. The simulator substitutes a chime so `npm run demo` works anywhere; that
+placeholder is never used for real speakers.
+
+### Things to know
+
+- **The speakers must be able to reach this server.** They fetch the clip themselves. The address is
+  taken from the connection to the HEOS system, which is right on an ordinary LAN; behind Docker,
+  NAT or a reverse proxy, set `HEOS_PUBLIC_URL`. It has to be plain `http` — HEOS devices refuse
+  certificates they do not know — and under 255 characters, a firmware limit.
+- **Recording needs a secure page.** Browsers only hand out the microphone over https or on
+  `localhost`. A phone opening the app at `http://192.168.x.x:3000` can type an announcement or send
+  a file, but cannot record one.
+- **A resumed track starts from its beginning.** The HEOS protocol has no seek command.
+- **A line input borrowed from another room** is resumed correctly if it was selected in this app.
+  HEOS reports only the input's name, not whose it is, so one chosen from another controller comes
+  back as the room's own input of that name.
+- **Rooms are not sample-synchronised** unless they are grouped: each output fetches and plays the
+  clip on its own, so adjacent rooms can be a fraction of a second apart. Group them first if that
+  matters.
+- **There is no sign-in**, here or anywhere else in the app: anyone who can reach the port can make
+  the speakers talk. Keep it on a network you trust, as you would the HEOS app itself.
+- **One announcement at a time.** A second is refused until the first has finished; otherwise it
+  would save the first one's clip and volume as "what the room was doing" and restore to that.
+
+The delicate part is knowing when a clip has finished, because the protocol never says so and the
+order of state events around a source change is undocumented. `server/announce/announcer.js` keeps
+two things apart: a player having *accepted* the stream (it reports a new now-playing) and a player
+actually *playing* it (a `play` state, or progress ticks after the switch). A speaker typically
+announces the switch, reports a stop as it drops the old source, and only then spends a while
+buffering — so a stop means "the clip ended" only once the clip is known to have been playing, and
+even then only if the player still says so a moment later. Timers back every stage, so a speaker
+that reports nothing at all still gets its room back, and a clip that outlasts its limit is stopped
+rather than left running.
 
 ## How it is put together
 
@@ -115,10 +200,15 @@ server/
     discovery.js    SSDP M-SEARCH + UPnP friendly-name lookup
     manager.js      picks configured host → discovery → simulator, owns the client
     mock/           the device simulator and its fake catalogue
-  api/routes.js     REST surface + generated SVG artwork
+  announce/
+    announcer.js    snapshot → interrupt → wait → restore, per output
+    tts.js          finds a speech engine on the host and drives it
+    clips.js        short-lived hosting of the audio speakers fetch
+    wav.js          WAV header parsing, and recognising audio by its content
+  api/              REST surface, announcement endpoints, generated SVG artwork
   ws/hub.js         broadcasts HEOS events, enriched with fresh player state
-public/             zero-build ES modules: dom helpers, store, three views
-test/               protocol unit tests + end-to-end tests over real TCP
+public/             zero-build ES modules: dom helpers, store, four views
+test/               unit tests + end-to-end tests over real TCP + browser tests
 ```
 
 Two details worth knowing if you extend it:
@@ -141,6 +231,15 @@ curl 'localhost:3000/api/search?sid=1024&q=night&scid=3'
 curl -X POST localhost:3000/api/play \
      -H 'content-type: application/json' \
      -d '{"pid":100001,"sid":1024,"cid":"album:1.1","action":"REPLACE_AND_PLAY"}'
+
+# Announcements: speak text, or send a file as the raw request body
+curl -X POST localhost:3000/api/announce \
+     -H 'content-type: application/json' \
+     -d '{"text":"Dinner is ready","pids":[100001,100002],"volume":45}'
+curl -X POST 'localhost:3000/api/announce/audio?pids=100001&volume=45' \
+     -H 'content-type: audio/wav' --data-binary @chime.wav
+curl localhost:3000/api/announce            # progress of the one in flight
+curl -X DELETE localhost:3000/api/announce  # stop it and restore the rooms
 ```
 
 `action` is one of `PLAY_NOW`, `PLAY_NEXT`, `ADD_TO_END`, `REPLACE_AND_PLAY`. Failures come back as
@@ -150,11 +249,11 @@ curl -X POST localhost:3000/api/play \
 
 ```bash
 npm test              # everything
-npm run test:unit     # protocol, client and launch tests — no browser needed
+npm run test:unit     # protocol, client, launch and announcement tests — no browser needed
 npm run test:browser  # the UI, driven in Chromium
 ```
 
-33 tests across four files:
+75 tests across five files:
 
 - `protocol.test.js` — command encoding and response parsing.
 - `client.test.js` — boots the simulator on a real socket and drives the real client through
@@ -163,9 +262,15 @@ npm run test:browser  # the UI, driven in Chromium
 - `startup.test.js` — spawns `node server/index.js` as a child process and checks it actually
   serves, including from a path containing a space and a symlink, and that bad input is rejected by
   the API rather than forwarded to the device.
+- `announce.test.js` — runs announcements against the simulator, which fetches each clip over HTTP
+  as a speaker would: rooms that were playing, paused, idle, on radio, on a line input and grouped
+  are each restored correctly; cancelling; a listener taking the room over mid-announcement; and
+  speakers that cannot fetch the clip, are slow to start it, never report that it started, never
+  report that it ended, or are still playing it when the time limit runs out.
+  Also WAV parsing, audio sniffing, and that announcement text cannot reach a shell.
 - `browser.test.js` — drives the real UI in Chromium against the real server: the browse hierarchy,
-  the action sheet, the mini player, live progress from device events, search, and volume
-  interaction.
+  the action sheet, the mini player, live progress from device events, search, volume interaction,
+  and announcing typed text, a microphone recording and an uploaded file.
 
 The browser tests need a Chromium:
 
@@ -189,7 +294,7 @@ is reverted.
 
 | Job | What it does |
 | --- | --- |
-| **Unit (Node 20, 22, 24)** | `npm ci` then `npm run test:unit` on every Node version `engines` claims |
+| **Unit (Node 20, 22, 24)** | `npm ci` then `npm run test:unit` on every Node version `engines` claims; the Node 22 leg installs eSpeak NG so speech is tested for real |
 | **Browser (Chromium)** | installs Chromium (cached on the lockfile's Playwright version) and runs `npm run test:browser` |
 | **Audit** | `npm audit --omit=dev --audit-level=moderate` over the dependencies that ship |
 

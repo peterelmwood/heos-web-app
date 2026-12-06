@@ -1,11 +1,19 @@
 /** Thin fetch wrapper around the server's REST API. */
 
-async function request(method, url, body) {
-  const response = await fetch(url, {
-    method,
+function request(method, url, body) {
+  return send(method, url, {
     headers: body ? { 'content-type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
+}
+
+/** POST a file or recording as the raw request body. */
+function upload(url, blob) {
+  return send('POST', url, { headers: { 'content-type': blob.type || 'application/octet-stream' }, body: blob });
+}
+
+async function send(method, url, { headers, body }) {
+  const response = await fetch(url, { method, headers, body });
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
@@ -59,4 +67,9 @@ export const api = {
   playUrl: (pid, url) => request('POST', '/api/play-url', { pid, url }),
   addFavorite: (payload) => request('POST', '/api/favorites', payload),
   removeFavorite: (mid) => request('DELETE', `/api/favorites/${encodeURIComponent(mid)}`),
+
+  announceInfo: () => request('GET', '/api/announce'),
+  announceText: (payload) => request('POST', '/api/announce', payload),
+  announceAudio: (blob, params) => upload(`/api/announce/audio${query(params)}`, blob),
+  cancelAnnouncement: () => request('DELETE', '/api/announce'),
 };

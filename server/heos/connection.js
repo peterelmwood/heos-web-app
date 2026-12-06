@@ -47,6 +47,14 @@ export class HeosConnection extends EventEmitter {
     this.heartbeatTimer = null;
   }
 
+  /**
+   * The local end of the socket: the address of the network interface that
+   * reaches the device, and therefore one the device can reach us back on.
+   */
+  get localAddress() {
+    return this.socket?.localAddress ?? null;
+  }
+
   connect() {
     if (this.socket) return this.readyPromise ?? Promise.resolve();
     this.closing = false;

@@ -836,7 +836,8 @@ input[type='range']::-moz-range-thumb {
   height: calc(var(--tabbar-h) + var(--safe-bottom));
   padding-bottom: var(--safe-bottom);
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   background: rgba(11, 14, 19, 0.96);
   backdrop-filter: blur(16px);
   border-top: 1px solid var(--line);
@@ -1012,6 +1013,429 @@ input[type='range']::-moz-range-thumb {
 .toast--error {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+/* --------------------------------------------------------------- announce */
+
+.announce {
+  padding: 14px 14px 4px;
+  display: grid;
+  gap: 12px;
+}
+
+.segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  border: 1px solid var(--line-soft);
+}
+
+.segmented__item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 6px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.segmented__item svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.segmented__item--on {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.announce__composer {
+  display: grid;
+  gap: 8px;
+  min-height: 118px;
+  align-content: start;
+}
+
+.announce__text {
+  width: 100%;
+  resize: vertical;
+  min-height: 84px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+  outline: none;
+}
+
+.announce__text:focus-visible {
+  border-color: var(--accent);
+}
+
+.announce__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.announce__count {
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.announce__note {
+  padding: 14px;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  border: 1px solid var(--line-soft);
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.announce__note-title {
+  color: var(--text);
+  font-weight: 650;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.announce__record {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  border: 1px solid var(--line-soft);
+  min-height: 92px;
+}
+
+.announce__clip {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.announce__clip audio {
+  width: 100%;
+  height: 34px;
+}
+
+.announce__hint {
+  color: var(--text-dim);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.announce__timer {
+  font-size: 22px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.announce__level {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.announce__level i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 90ms linear;
+}
+
+.recbtn {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--accent);
+  color: #04121c;
+}
+
+.recbtn:hover {
+  background: var(--accent-strong);
+}
+
+.recbtn svg {
+  width: 26px;
+  height: 26px;
+}
+
+.recbtn--live {
+  background: var(--danger);
+  color: #fff;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.recbtn--live:hover {
+  background: var(--danger);
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 95, 109, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(255, 95, 109, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recbtn--live {
+    animation: none;
+  }
+}
+
+#screen-announce .section-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.announce__all {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--accent);
+  padding: 4px 2px;
+}
+
+.announce__room {
+  min-height: 56px;
+}
+
+.check {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 2px solid var(--line);
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: #04121c;
+}
+
+.check svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 3;
+}
+
+.check--on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.announce__options {
+  display: flex;
+  flex-direction: column;
+}
+
+.toggle {
+  padding-right: 14px;
+}
+
+.toggle__detail {
+  white-space: normal;
+}
+
+.switch {
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--line);
+  padding: 3px;
+  flex: none;
+  transition: background 140ms ease;
+}
+
+.switch i {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform 140ms ease;
+}
+
+.switch--on {
+  background: var(--accent);
+}
+
+.switch--on i {
+  transform: translateX(18px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .switch,
+  .switch i {
+    transition: none;
+  }
+}
+
+.announce__volume {
+  padding: 4px 14px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.announce__volume--off {
+  opacity: 0.4;
+}
+
+.announce__value {
+  width: 30px;
+  text-align: right;
+  color: var(--text-faint);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app {
+  /* Height the mini player currently takes up; zero when it is hidden. */
+  --mini-space: 0px;
+}
+
+.app--mini {
+  --mini-space: var(--mini-h);
+}
+
+/* This screen ends in a pinned footer, so the form above it only needs to
+   clear that footer rather than the mini player and tab bar. */
+#screen-announce .scroll {
+  padding-bottom: 16px;
+}
+
+.announce__send {
+  flex: none;
+  margin-bottom: calc(var(--tabbar-h) + var(--mini-space) + var(--safe-bottom));
+  padding: 12px 14px;
+  display: grid;
+  /* minmax(0, …) lets long one-line text truncate instead of widening the page. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.announce__status:empty {
+  display: none;
+}
+
+.btn[disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn--primary[disabled]:hover {
+  background: var(--accent);
+}
+
+.statuscard {
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg-elevated);
+  padding: 8px 8px 8px 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.statuscard--failed {
+  border-color: var(--danger);
+}
+
+.statuscard--done {
+  border-color: rgba(47, 182, 255, 0.45);
+}
+
+.statuscard__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.statuscard__head > svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  color: var(--accent);
+}
+
+.statuscard--failed .statuscard__head > svg {
+  color: var(--danger);
+}
+
+.statuscard__title {
+  font-weight: 650;
+}
+
+.statuscard__text {
+  font-size: 13px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statuscard__rooms {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.statuscard__rooms li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.statuscard__state {
+  color: var(--text-faint);
+  text-align: right;
+}
+
+.statuscard__rooms {
+  padding: 0 6px 4px 0;
+}
+
+.statuscard__rooms .statuscard__state {
+  color: var(--danger);
+}
+
+.spinner--small {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+  flex: none;
 }
 
 /* ---------------------------------------------------------------- desktop */

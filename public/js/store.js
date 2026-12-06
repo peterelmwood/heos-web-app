@@ -46,6 +46,8 @@ export const state = {
   /** pid → {position, duration} from `player_now_playing_progress`. */
   progress: new Map(),
   tab: 'music',
+  /** The announcement in flight, or the last one, as the server reports it. */
+  announcement: null,
 };
 
 export const getPlayer = (pid) => state.players.find((player) => player.pid === Number(pid)) ?? null;
@@ -73,6 +75,29 @@ export function setTarget(pid) {
   localStorage.setItem(TARGET_KEY, String(pid));
   store.emit('target', state.targetPid);
   store.emit('players', state.players);
+}
+
+export function setAnnouncement(announcement) {
+  state.announcement = announcement;
+  store.emit('announcement', announcement);
+}
+
+/** Announcement clips are served from here; see server/api/announce.js. */
+const CLIP_PATH = '/api/announce/clips/';
+
+/**
+ * What a room is playing, for display.
+ *
+ * To a speaker an announcement is just a stream URL, and it keeps reporting
+ * that URL as "now playing" long after the clip has ended. Showing a raw link
+ * in a room that is actually silent would be wrong twice over, so a clip that
+ * is playing reads as "Announcement" and a finished one as nothing at all.
+ */
+export function nowPlayingOf(player) {
+  const now = player?.nowPlaying ?? {};
+  if (typeof now.mid !== 'string' || !now.mid.includes(CLIP_PATH)) return now;
+  if (player.state !== 'play') return {};
+  return { type: 'station', station: 'Announcement', song: null, artist: null, album: null, image: null, mid: null };
 }
 
 export function setStatus(status) {

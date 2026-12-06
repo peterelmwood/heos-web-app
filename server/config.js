@@ -17,6 +17,21 @@ export const config = {
   /** Fall back to the simulator when no speaker answers discovery. */
   mockFallback: bool(process.env.HEOS_MOCK_FALLBACK, true),
   discoveryTimeout: Number(process.env.HEOS_DISCOVERY_TIMEOUT ?? 5000),
+  /**
+   * Origin the *speakers* fetch announcement audio from, e.g.
+   * `http://192.168.1.20:3000`. Worked out from the HEOS connection when unset;
+   * set it when this server sits behind NAT, Docker or a reverse proxy. Must be
+   * plain http — HEOS devices reject certificates they do not know.
+   */
+  publicUrl: (process.env.HEOS_PUBLIC_URL || '').replace(/\/+$/, '') || null,
+  /** Speech synthesis for announcements. */
+  tts: {
+    /** auto | say | espeak | sapi | command | tone | none */
+    engine: (process.env.HEOS_TTS_ENGINE || 'auto').toLowerCase(),
+    /** Shell command that reads $HEOS_TTS_TEXT_FILE and writes a WAV to $HEOS_TTS_OUTPUT. */
+    command: process.env.HEOS_TTS_COMMAND || null,
+    voice: process.env.HEOS_TTS_VOICE || null,
+  },
   /** Optional HEOS account credentials, used to unlock streaming services. */
   account: {
     username: process.env.HEOS_USERNAME || null,

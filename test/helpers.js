@@ -120,15 +120,17 @@ function findChromium() {
  * does not guarantee a downloaded browser, and a missing binary should not
  * make the whole suite red for someone who only wanted the unit tests.
  *
+ * @param {object} [options]
+ * @param {string[]} [options.args] extra browser command-line switches
  * @returns {Promise<import('playwright').Browser | null>}
  */
-export async function launchChromium() {
+export async function launchChromium({ args = [] } = {}) {
   const { chromium } = await import('playwright');
   const attempts = [undefined, findChromium()].filter((value, index, all) => all.indexOf(value) === index);
   let lastError;
   for (const executablePath of attempts) {
     try {
-      return await chromium.launch(executablePath ? { executablePath } : {});
+      return await chromium.launch(executablePath ? { executablePath, args } : { args });
     } catch (err) {
       lastError = err;
     }

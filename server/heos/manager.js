@@ -11,6 +11,20 @@ import { discoverDevices } from './discovery.js';
 import { MockHeosDevice } from './mock/device.js';
 import { config } from '../config.js';
 
+/**
+ * The only URLs the simulator may fetch: announcement clips served by this
+ * very server. See `MockHeosDevice#playUrl` for why it is not simply "any".
+ */
+function isOwnAnnouncementClip(url) {
+  try {
+    const target = new URL(url);
+    const own = new URL(config.publicUrl ?? `http://127.0.0.1:${config.port}`);
+    return target.origin === own.origin && target.pathname.startsWith('/api/announce/clips/');
+  } catch {
+    return false;
+  }
+}
+
 export class HeosManager extends EventEmitter {
   constructor() {
     super();
@@ -90,7 +104,7 @@ export class HeosManager extends EventEmitter {
 
   async #startMock(reason) {
     this.emit('log', `Starting the HEOS simulator (${reason}).`);
-    this.mockDevice = new MockHeosDevice({ host: '127.0.0.1', port: 0 });
+    this.mockDevice = new MockHeosDevice({ host: '127.0.0.1', port: 0, mayFetch: isOwnAnnouncementClip });
     const { host, port } = await this.mockDevice.start();
     await this.connectTo(host, { port, mode: 'mock', name: 'HEOS Simulator' });
     return this.status;

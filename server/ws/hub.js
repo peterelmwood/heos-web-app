@@ -8,6 +8,7 @@
  */
 
 import { WebSocketServer } from 'ws';
+import { announcer } from '../announce/index.js';
 import { manager } from '../heos/manager.js';
 
 /** Events that are worth a follow-up query before broadcasting. */
@@ -31,6 +32,7 @@ export function attachWebSocket(server) {
 
   wss.on('connection', (socket) => {
     socket.send(JSON.stringify({ type: 'status', status: manager.status }));
+    if (announcer.current) socket.send(JSON.stringify({ type: 'announcement', announcement: announcer.current }));
     socket.on('message', (raw) => {
       // The only client message is a keepalive ping.
       try {
@@ -43,6 +45,7 @@ export function attachWebSocket(server) {
 
   manager.on('status', (status) => broadcast({ type: 'status', status }));
   manager.on('log', (message) => broadcast({ type: 'log', message }));
+  announcer.on('update', (announcement) => broadcast({ type: 'announcement', announcement }));
 
   manager.on('heos-event', async (event) => {
     if (!ENRICHED.has(event.type) || !event.pid) {

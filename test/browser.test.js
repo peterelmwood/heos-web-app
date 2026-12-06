@@ -14,6 +14,7 @@
 import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { encodeWav } from '../server/announce/wav.js';
 import { launchChromium, until, withServer } from './helpers.js';
 
 const PORT = 3421;
@@ -25,7 +26,9 @@ let server;
 let stopServer;
 
 before(async () => {
-  browser = await launchChromium();
+  // A synthetic microphone, and no permission prompt to click through: the
+  // recording test needs real samples to flow, not a mocked recorder.
+  browser = await launchChromium({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   if (!browser) return;
   // Keep one server up for the whole file; each test gets a fresh page.
   let release;
@@ -56,8 +59,8 @@ after(async () => {
  * Open the app in a fresh page, failing the test on any console error.
  * Returns the page plus a counter of volume requests for throttling checks.
  */
-async function openApp() {
-  const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+async function openApp({ viewport = { width: 430, height: 900 }, permissions = [] } = {}) {
+  const page = await browser.newPage({ viewport, permissions });
   const errors = [];
   const volumeRequests = [];
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
@@ -71,6 +74,44 @@ async function openApp() {
   await page.locator('.tabbar').waitFor();
   return { page, errors, volumeRequests };
 }
+
+const getJson = async (url) => (await fetch(`${BASE}${url}`)).json();
+const postJson = (url, body) =>
+  fetch(`${BASE}${url}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+/** The room as the device reports it, by name. */
+const deviceRoom = async (name) => {
+  const { players } = await getJson('/api/players');
+  return players.find((player) => player.name === name);
+};
+
+/** Id of the most recent announcement the server knows about, if any. */
+const lastAnnouncementId = async () => (await getJson('/api/announce')).current?.id ?? null;
+
+/**
+ * Wait for a *new* announcement to reach a terminal phase, and return it.
+ *
+ * The server keeps reporting the last announcement after it ends, and the
+ * tests share one server — so without `previousId` this would happily return
+ * the previous test's result before the new request had even arrived.
+ */
+const announcementFinished = (previousId) =>
+  until(
+    async () => {
+      const { current } = await getJson('/api/announce');
+      if (!current || current.id === previousId) return null;
+      return ['done', 'failed', 'cancelled'].includes(current.phase) ? current : null;
+    },
+    { message: 'the announcement to finish', timeout: 20_000 },
+  );
+
+/** True if anything in the page pokes out past the right edge of the viewport. */
+const overflowsSideways = (page) =>
+  page.evaluate(
+    () =>
+      document.documentElement.scrollWidth > innerWidth ||
+      [...document.querySelectorAll('#screen-announce *')].some((el) => el.getBoundingClientRect().right > innerWidth + 0.5),
+  );
 
 const deviceVolume = async (name) => {
   const { players } = await (await fetch(`${BASE}/api/players`)).json();
@@ -386,6 +427,243 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
         { message: 'the station to start playing' },
       );
       assert.equal(nowPlaying.station, 'Jazz24');
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  // ------------------------------------------------------- announcements
+
+  test('announces typed text to the chosen rooms, then gives each room back', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      const title = await playFirstSong(page);
+      const living = await deviceRoom('Living Room');
+      await postJson(`/api/players/${living.pid}/volume`, { level: 20 });
+
+      await page.locator('.tab[data-tab="announce"]').click();
+      const send = page.locator('.announce__send .btn--primary');
+      const text = page.locator('.announce__text');
+      await text.waitFor();
+
+      // Starts on the room music is going to, and says what is still missing.
+      await until(async () => (await page.locator('.announce__room[aria-checked="true"] .row__title').allInnerTexts()).length === 1, {
+        message: 'a room to be preselected',
+      });
+      assert.deepEqual(await page.locator('.announce__room[aria-checked="true"] .row__title').allInnerTexts(), ['Living Room']);
+      assert.equal(await send.isDisabled(), true);
+      assert.match(await send.innerText(), /Type a message/);
+
+      await text.fill('Dinner is ready');
+      await page.getByRole('checkbox', { name: /Kitchen/ }).click();
+      assert.match(await send.innerText(), /Announce to 2 rooms/);
+
+      // Plain Enter must not send: it is a new line in a message the whole
+      // house would hear.
+      const previous = await lastAnnouncementId();
+      await text.press('Enter');
+      await page.waitForTimeout(300);
+      assert.equal(await lastAnnouncementId(), previous, 'Enter alone must not announce');
+      await text.fill('Dinner is ready');
+
+      await send.click();
+      await page.locator('.statuscard[data-phase="playing"]').waitFor();
+      assert.equal(await send.isDisabled(), true, 'no second announcement while one plays');
+
+      const result = await announcementFinished(previous);
+      assert.equal(result.phase, 'done');
+      assert.deepEqual(result.targets.map((target) => [target.name, target.status]), [
+        ['Living Room', 'done'],
+        ['Kitchen', 'done'],
+      ]);
+
+      // The device, not the UI, is the judge of whether the rooms came back.
+      const after = await until(
+        async () => {
+          const room = await deviceRoom('Living Room');
+          return room.state === 'play' && room.nowPlaying.song === title ? room : null;
+        },
+        { message: 'the music to resume' },
+      );
+      assert.equal(after.volume, 20);
+      assert.equal((await deviceRoom('Kitchen')).state, 'stop');
+
+      // Regression guard: every device event used to rebuild views wholesale.
+      // This one holds a text field, and must not lose it to a re-render.
+      assert.equal(await text.inputValue(), 'Dinner is ready');
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('Stop cuts an announcement short, and a long one never widens the page', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp({ viewport: { width: 360, height: 640 } });
+    try {
+      await page.locator('.tab[data-tab="announce"]').click();
+      await page.locator('.announce__text').fill(`Attention please. ${'Everyone come to the table now. '.repeat(8)}`);
+      await page.getByRole('checkbox', { name: /Patio/ }).click();
+      const previous = await lastAnnouncementId();
+      await page.locator('.announce__send .btn--primary').click();
+      await page.locator('.statuscard[data-phase="playing"]').waitFor();
+
+      // Regression guard: the one-line status used to force the footer wider
+      // than a phone screen when the text was long.
+      assert.equal(await overflowsSideways(page), false);
+
+      // To a speaker the clip is just a stream URL. The room should say what
+      // it is, not show the link. (Checked here because this clip is long and
+      // only ends when the test stops it.)
+      await until(async () => (await page.getByRole('checkbox', { name: /Patio/ }).innerText()).includes('Announcement'), {
+        message: 'the room to show "Announcement" rather than a clip URL',
+      });
+
+      await page.getByRole('button', { name: 'Stop', exact: true }).click();
+      const result = await announcementFinished(previous);
+      assert.equal(result.phase, 'cancelled');
+      await page.locator('.statuscard[data-phase="cancelled"]').waitFor();
+      assert.equal((await deviceRoom('Patio')).state, 'stop');
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('records from the microphone and announces the recording', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp({ permissions: ['microphone'] });
+    try {
+      await page.locator('.tab[data-tab="announce"]').click();
+      await page.getByRole('tab', { name: 'Record' }).click();
+      const send = page.locator('.announce__send .btn--primary');
+      assert.match(await send.innerText(), /Record a message/);
+
+      await page.getByRole('button', { name: 'Start recording', exact: true }).click();
+      await page.locator('.recbtn--live').waitFor();
+      assert.match(await send.innerText(), /Stop recording first/);
+      // Wait on the recorder's own clock, so we know samples are arriving.
+      await until(async () => (await page.locator('.announce__timer').innerText()) !== '0:00', {
+        message: 'the recording timer to advance',
+      });
+      await page.getByRole('button', { name: 'Stop recording', exact: true }).click();
+      await page.locator('.announce__clip audio').waitFor();
+
+      const previous = await lastAnnouncementId();
+      await send.click();
+      const result = await announcementFinished(previous);
+      assert.equal(result.phase, 'done');
+      assert.equal(result.kind, 'audio');
+      // The server only reports a duration for audio it parsed as real WAV, so
+      // this proves the in-browser encoder produced a valid file.
+      assert.ok(result.durationMs >= 900, `expected about a second of audio, got ${result.durationMs}ms`);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('announces an uploaded audio file', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      await page.locator('.tab[data-tab="announce"]').click();
+      await page.getByRole('tab', { name: 'Audio file' }).click();
+      await page.locator('#screen-announce input[type=file]').setInputFiles({
+        name: 'door chime.wav',
+        mimeType: 'audio/wav',
+        buffer: encodeWav(new Int16Array(4000), 8000),
+      });
+      await page.locator('.announce__clip audio').waitFor();
+      const previous = await lastAnnouncementId();
+      await page.locator('.announce__send .btn--primary').click();
+
+      const result = await announcementFinished(previous);
+      assert.equal(result.phase, 'done');
+      assert.equal(result.text, 'door chime.wav');
+      assert.equal(result.durationMs, 500);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('typing is never interrupted by the screen updating around it', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      // Regression guard. Opening the tab fetches what the server can do, and
+      // the composer used to be rebuilt when that answer arrived — replacing
+      // the text field under a user who had already started typing, dropping
+      // focus and every keystroke after it. Make the answer arrive mid-sentence.
+      await page.route('**/api/announce', async (route) => {
+        if (route.request().method() === 'GET') await new Promise((resolve) => setTimeout(resolve, 700));
+        await route.continue();
+      });
+      await page.locator('.tab[data-tab="announce"]').click();
+      const text = page.locator('.announce__text');
+      await text.click();
+      await page.keyboard.type('Dinner is ready', { delay: 90 });
+      await page.locator('.announce__meta span').first().filter({ hasText: /Spoken by|chime/ }).waitFor();
+
+      assert.equal(await text.inputValue(), 'Dinner is ready');
+      assert.equal(await text.evaluate((node) => node === document.activeElement), true, 'the text field keeps focus');
+
+      // …and device events redrawing the room list must not disturb it either.
+      const kitchen = await deviceRoom('Kitchen');
+      await postJson(`/api/players/${kitchen.pid}/volume`, { level: 31 });
+      await page.keyboard.type(' now', { delay: 60 });
+      assert.equal(await text.inputValue(), 'Dinner is ready now');
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('rooms and options can be worked from the keyboard without losing focus', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      await page.locator('.tab[data-tab="announce"]').click();
+      const patio = page.getByRole('checkbox', { name: /Patio/ });
+      await patio.focus();
+
+      // Toggling redraws the list. Focus has to land on the new copy of the
+      // same room, or each press would strand a keyboard user.
+      await page.keyboard.press('Space');
+      assert.equal(await patio.getAttribute('aria-checked'), 'true');
+      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+      await page.keyboard.press('Space');
+      assert.equal(await patio.getAttribute('aria-checked'), 'false');
+      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+
+      const resume = page.getByRole('switch', { name: /Resume music afterwards/ });
+      await resume.focus();
+      await page.keyboard.press('Enter');
+      assert.equal(await resume.getAttribute('aria-checked'), 'false');
+      assert.equal(await resume.evaluate((node) => node === document.activeElement), true);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('announcement choices survive a reload', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      await page.locator('.tab[data-tab="announce"]').click();
+      await page.getByRole('button', { name: 'Select all' }).click();
+      await page.getByRole('switch', { name: /Resume music afterwards/ }).click();
+
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.locator('.tab[data-tab="announce"]').click();
+      await until(async () => (await page.locator('.announce__room[aria-checked="true"]').count()) === 4, {
+        message: 'all four rooms to be selected again',
+      });
+      assert.equal(await page.getByRole('switch', { name: /Resume music afterwards/ }).getAttribute('aria-checked'), 'false');
       assert.deepEqual(errors, []);
     } finally {
       await page.close();

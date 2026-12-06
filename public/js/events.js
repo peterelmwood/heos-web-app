@@ -10,6 +10,7 @@ import {
   refreshPlayers,
   refreshQueue,
   refreshSources,
+  setAnnouncement,
   setProgress,
   setStatus,
   state,
@@ -51,6 +52,8 @@ export function connectEvents() {
       console.info('[heos]', data.message);
     } else if (data.type === 'event') {
       handleHeosEvent(data.event, data.state);
+    } else if (data.type === 'announcement') {
+      setAnnouncement(data.announcement);
     }
   });
 }

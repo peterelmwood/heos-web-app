@@ -9,7 +9,17 @@ import { icon } from '../icons.js';
 import { bindVolumeSlider, transport } from '../actions.js';
 import { attempt } from '../components/toast.js';
 import { openSystemSheet } from '../system.js';
-import { controlPid, groupOf, interaction, refreshPlayers, setTab, setTarget, state, store } from '../store.js';
+import {
+  controlPid,
+  groupOf,
+  interaction,
+  nowPlayingOf,
+  refreshPlayers,
+  setTab,
+  setTarget,
+  state,
+  store,
+} from '../store.js';
 
 export class RoomsView {
   constructor() {
@@ -84,7 +94,7 @@ export class RoomsView {
   card(player, group) {
     if (!player) return null;
     const selected = player.pid === state.targetPid;
-    const now = player.nowPlaying ?? {};
+    const now = nowPlayingOf(player);
     const nowLine = now.song || now.station
       ? [now.song || now.station, now.artist].filter(Boolean).join(' — ')
       : 'Nothing playing';
