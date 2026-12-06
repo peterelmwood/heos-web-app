@@ -137,6 +137,11 @@ export class HeosClient extends EventEmitter {
     return this.connection.connected;
   }
 
+  /** Our own address on the interface that reaches the HEOS system. */
+  get localAddress() {
+    return this.connection.localAddress;
+  }
+
   connect() {
     return this.connection.connect();
   }
@@ -217,6 +222,16 @@ export class HeosClient extends EventEmitter {
         Array.isArray(nowPlaying.payload) ? nowPlaying.payload[0] : nowPlaying.payload,
       ),
     };
+  }
+
+  async getPlayState(pid) {
+    const response = await this.connection.send('player/get_play_state', { pid });
+    return response.message.state;
+  }
+
+  async getNowPlaying(pid) {
+    const response = await this.connection.send('player/get_now_playing_media', { pid });
+    return normaliseNowPlaying(Array.isArray(response.payload) ? response.payload[0] : response.payload);
   }
 
   async setPlayState(pid, state) {

@@ -9,6 +9,7 @@
 
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
+import { parseWav, sniffAudio } from '../../announce/wav.js';
 import { parseCommand, stringifyAttributes, SOURCE_IDS } from '../protocol.js';
 import {
   art,
@@ -26,6 +27,53 @@ import {
 } from './catalog.js';
 
 const TICK_MS = 1000;
+/** How much of a stream the simulator reads to work out what it was given. */
+const PROBE_BYTES = 64 * 1024;
+const PROBE_TIMEOUT_MS = 5000;
+
+/** Default fetch policy: only this machine. */
+function isLoopbackUrl(url) {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetch the start of a stream URL the way a speaker would before playing it.
+ *
+ * @returns {Promise<{ok: boolean, durationMs?: number}>} `durationMs` is 0 for
+ *   a live stream with no stated length
+ */
+async function probeStream(url) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    if (!response.ok || !response.body) return { ok: false };
+    const total = Number(response.headers.get('content-length')) || 0;
+
+    const chunks = [];
+    let read = 0;
+    const reader = response.body.getReader();
+    while (read < PROBE_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      read += value.length;
+    }
+    await reader.cancel().catch(() => {});
+    const head = Buffer.concat(chunks);
+
+    const wav = parseWav(head, { totalBytes: total || head.length });
+    if (wav) return { ok: true, durationMs: wav.durationMs ?? 0 };
+    if (!sniffAudio(head)) return { ok: false };
+    // Compressed audio does not state its length up front; assume 128 kbps.
+    return { ok: true, durationMs: total ? Math.round((total * 8) / 128) : 0 };
+  } catch {
+    return { ok: false };
+  }
+}
 
 class HeosError extends Error {
   constructor(eid, text) {
@@ -92,10 +140,18 @@ const stationItem = (station) => ({
 });
 
 export class MockHeosDevice extends EventEmitter {
-  constructor({ host = '127.0.0.1', port = 0 } = {}) {
+  /**
+   * @param {object} [options]
+   * @param {number} [options.tickMs] playback clock resolution; tests shorten it
+   * @param {(url: string) => boolean} [options.mayFetch] which stream URLs the
+   *   simulator is allowed to actually request; see `#playUrl`
+   */
+  constructor({ host = '127.0.0.1', port = 0, tickMs = TICK_MS, mayFetch = isLoopbackUrl } = {}) {
     super();
     this.host = host;
     this.requestedPort = port;
+    this.tickMs = tickMs;
+    this.mayFetch = mayFetch;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -132,7 +188,7 @@ export class MockHeosDevice extends EventEmitter {
       this.server.once('error', reject);
       this.server.listen(this.requestedPort, this.host, () => {
         this.port = this.server.address().port;
-        this.tick = setInterval(() => this.#advancePlayback(), TICK_MS);
+        this.tick = setInterval(() => this.#advancePlayback(), this.tickMs);
         this.tick.unref?.();
         resolve({ host: this.host, port: this.port });
       });
@@ -457,7 +513,7 @@ export class MockHeosDevice extends EventEmitter {
         image_url: station.image,
         mid: station.mid,
         qid: '',
-        sid: String(SOURCE_IDS.TUNEIN),
+        sid: String(station.sid ?? SOURCE_IDS.TUNEIN),
       };
     }
     const item = player.queue.find((entry) => entry.qid === String(player.currentQid));
@@ -492,15 +548,24 @@ export class MockHeosDevice extends EventEmitter {
     for (const [pid, player] of this.players) {
       if (player.state !== 'play') continue;
       if (player.station) {
-        player.position += TICK_MS;
-        this.#broadcast('player_now_playing_progress', { pid, cur_pos: player.position, duration: 0 });
+        player.position += this.tickMs;
+        const length = player.station.durationMs ?? 0;
+        // A finite clip played from a URL simply stops when it runs out; the
+        // player keeps showing it and does not move on to anything else.
+        if (length && player.position >= length) {
+          player.state = 'stop';
+          player.position = 0;
+          this.#broadcast('player_state_changed', { pid, state: 'stop' });
+          continue;
+        }
+        this.#broadcast('player_now_playing_progress', { pid, cur_pos: player.position, duration: length });
         continue;
       }
       if (!player.duration) {
         const track = findTrack(player.queue.find((i) => i.qid === String(player.currentQid))?.mid);
         player.duration = track?.duration ?? 0;
       }
-      player.position += TICK_MS;
+      player.position += this.tickMs;
       if (player.duration && player.position >= player.duration) {
         if (player.repeat === 'on_one') {
           player.position = 0;
@@ -938,15 +1003,54 @@ export class MockHeosDevice extends EventEmitter {
     }
     const track = findTrack(attrs.mid);
     if (track) return this.#addToQueue({ ...attrs, aid: '1' });
-    if (attrs.url) {
-      player.station = { mid: attrs.url, name: attrs.url, description: 'Streaming URL', image: art('URL') };
-      player.state = 'play';
-      player.position = 0;
-      this.#emitNowPlaying(attrs.pid);
-      this.#broadcast('player_state_changed', { pid: attrs.pid, state: 'play' });
-      return { message: { pid: attrs.pid, url: attrs.url } };
-    }
+    if (attrs.url) return this.#playUrl(player, attrs);
     throw INVALID_ID('Unknown media id');
+  }
+
+  /**
+   * Play an arbitrary URL, as a real speaker does: accept the command at once,
+   * drop what was playing, then go and fetch the stream. Only once that fetch
+   * succeeds does playback begin — and if it fails, a playback error is the
+   * only notice the controller gets. The events deliberately arrive in the
+   * awkward order (now-playing, a stop, and only then play) that a controller
+   * has to cope with when it waits for a clip to finish.
+   */
+  #playUrl(player, attrs) {
+    const { pid, url } = attrs;
+    if (url.length > 255) throw new HeosError(9, 'URL too long');
+
+    const stream = { mid: url, name: 'Url Stream', description: url, image: art('URL'), sid: '', durationMs: 0 };
+    const wasPlaying = player.state === 'play';
+    player.station = stream;
+    player.currentQid = null;
+    player.position = 0;
+    player.duration = 0;
+    player.state = 'stop';
+    this.#emitNowPlaying(pid);
+    if (wasPlaying) this.#broadcast('player_state_changed', { pid, state: 'stop' });
+
+    // A real speaker fetches whatever it is given, from its own place on the
+    // network. The simulator lives inside the server process, so doing the
+    // same would let anyone who can reach the API make this machine request
+    // arbitrary internal addresses. It therefore only fetches URLs it has been
+    // told are safe (the server's own announcement clips); anything else is
+    // treated as an endless live stream, without a request being made.
+    const probing = this.mayFetch(url) ? probeStream(url) : Promise.resolve({ ok: true, durationMs: 0 });
+
+    probing.then((probe) => {
+      // Ignore the answer if the device was shut down or told to play
+      // something else while the fetch was in flight.
+      if (!this.server || player.station !== stream) return;
+      if (!probe.ok) {
+        this.#broadcast('player_playback_error', { pid, error: 'Unable to play media' });
+        return;
+      }
+      stream.durationMs = probe.durationMs;
+      player.position = 0;
+      player.state = 'play';
+      this.#broadcast('player_state_changed', { pid, state: 'play' });
+    });
+    return { message: { pid, url } };
   }
 
   #playInput(attrs) {
@@ -958,6 +1062,7 @@ export class MockHeosDevice extends EventEmitter {
       name: `${label} · ${sourcePlayer.info.name}`,
       description: 'Line input',
       image: art(attrs.input),
+      sid: SOURCE_IDS.AUX_INPUT,
     };
     player.currentQid = null;
     player.position = 0;

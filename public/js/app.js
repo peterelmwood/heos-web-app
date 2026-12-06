@@ -1,4 +1,4 @@
-/** Bootstraps the shell: tab bar, mini player, and the three screens. */
+/** Bootstraps the shell: tab bar, mini player, and the screens. */
 
 import { api } from './api.js';
 import { artwork, fill, h } from './dom.js';
@@ -7,10 +7,12 @@ import { transport } from './actions.js';
 import { attempt } from './components/toast.js';
 import { connectEvents } from './events.js';
 import { openDevicePicker, connect } from './system.js';
+import { AnnounceView } from './views/announce.js';
 import { MusicView } from './views/music.js';
 import { NowPlayingView } from './views/nowplaying.js';
 import { RoomsView } from './views/rooms.js';
 import {
+  nowPlayingOf,
   refreshPlayers,
   refreshSources,
   refreshStatus,
@@ -24,6 +26,7 @@ const TABS = [
   { id: 'rooms', label: 'Rooms', icon: 'speaker' },
   { id: 'music', label: 'Music', icon: 'music' },
   { id: 'now', label: 'Now Playing', icon: 'disc' },
+  { id: 'announce', label: 'Announce', icon: 'megaphone' },
 ];
 
 class App {
@@ -33,6 +36,7 @@ class App {
       rooms: new RoomsView(),
       music: new MusicView(),
       now: new NowPlayingView(),
+      announce: new AnnounceView(),
     };
     this.mini = h('button.mini', { type: 'button', 'aria-label': 'Open now playing', onclick: () => setTab('now') });
     this.miniBar = h('div.mini__bar', { style: { width: '0%' } });
@@ -85,10 +89,12 @@ class App {
 
   renderMini() {
     const player = targetPlayer();
-    const now = player?.nowPlaying ?? {};
+    const now = nowPlayingOf(player);
     const title = now.song || now.station;
     const visible = Boolean(player && title) && state.tab !== 'now';
     this.mini.hidden = !visible;
+    // Lets screens with a pinned footer sit directly above whatever is there.
+    this.root.classList.toggle('app--mini', visible);
     if (!visible) return;
 
     fill(

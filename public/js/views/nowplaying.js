@@ -13,6 +13,7 @@ import {
   controlPid,
   groupOf,
   interaction,
+  nowPlayingOf,
   refreshQueue,
   state,
   store,
@@ -106,7 +107,7 @@ export class NowPlayingView {
   }
 
   renderNow(player) {
-    const now = player.nowPlaying ?? {};
+    const now = nowPlayingOf(player);
     const isRadio = now.type === 'station';
     const title = now.song || now.station || 'Nothing playing';
     const progress = state.progress.get(player.pid) ?? { position: 0, duration: 0 };

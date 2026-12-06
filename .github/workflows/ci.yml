@@ -41,6 +41,13 @@ jobs:
       # `npm ci` also fails if package-lock.json has drifted from package.json.
       - run: npm ci
 
+      # One leg gets a real speech engine, so announcements are tested with
+      # actual synthesised speech and not only the simulator's placeholder. The
+      # other legs prove everything else works on a machine that has none.
+      - name: Install a speech engine
+        if: matrix.node == '22'
+        run: sudo apt-get update && sudo apt-get install -y espeak-ng
+
       - run: npm run test:unit
 
   browser:
