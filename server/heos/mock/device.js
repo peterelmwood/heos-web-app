@@ -145,13 +145,16 @@ export class MockHeosDevice extends EventEmitter {
    * @param {number} [options.tickMs] playback clock resolution; tests shorten it
    * @param {(url: string) => boolean} [options.mayFetch] which stream URLs the
    *   simulator is allowed to actually request; see `#playUrl`
+   * @param {number} [options.bufferMs] how long a URL stream takes to start
+   *   after it is requested, as a speaker on slow Wi-Fi would
    */
-  constructor({ host = '127.0.0.1', port = 0, tickMs = TICK_MS, mayFetch = isLoopbackUrl } = {}) {
+  constructor({ host = '127.0.0.1', port = 0, tickMs = TICK_MS, mayFetch = isLoopbackUrl, bufferMs = 0 } = {}) {
     super();
     this.host = host;
     this.requestedPort = port;
     this.tickMs = tickMs;
     this.mayFetch = mayFetch;
+    this.bufferMs = bufferMs;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -1036,8 +1039,9 @@ export class MockHeosDevice extends EventEmitter {
     // told are safe (the server's own announcement clips); anything else is
     // treated as an endless live stream, without a request being made.
     const probing = this.mayFetch(url) ? probeStream(url) : Promise.resolve({ ok: true, durationMs: 0 });
+    const buffering = new Promise((resolve) => setTimeout(resolve, this.bufferMs));
 
-    probing.then((probe) => {
+    Promise.all([probing, buffering]).then(([probe]) => {
       // Ignore the answer if the device was shut down or told to play
       // something else while the fetch was in flight.
       if (!this.server || player.station !== stream) return;

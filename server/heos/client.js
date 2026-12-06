@@ -116,6 +116,8 @@ export class HeosClient extends EventEmitter {
     this.host = host;
     this.connection = new HeosConnection({ host, port });
     this.signedInUser = null;
+    /** pid → the line input we last selected for it, and whose input it is. */
+    this.inputSources = new Map();
 
     this.connection.on('connect', async () => {
       try {
@@ -392,6 +394,20 @@ export class HeosClient extends EventEmitter {
   /** Play a physical input, e.g. `inputs/aux_in_1`. */
   async playInput({ pid, input, sourcePid }) {
     await this.connection.send('browse/play_input', { pid, input, spid: sourcePid });
+    this.inputSources.set(Number(pid), { input, sourcePid: Number(sourcePid ?? pid) });
+  }
+
+  /**
+   * Whose line input `pid` is listening to, if we were the one that selected
+   * it. A room can play an input that belongs to another player, but
+   * now-playing only reports the input's name, not its owner — so the only way
+   * to select the same one again later is to have remembered. Returns
+   * undefined for an input chosen from another controller, which then falls
+   * back to the room's own input of that name.
+   */
+  inputSourceFor(pid, input) {
+    const remembered = this.inputSources.get(Number(pid));
+    return remembered && remembered.input === input ? remembered.sourcePid : undefined;
   }
 
   /** Play a HEOS URL (used by the "play URL" affordance). */

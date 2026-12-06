@@ -169,8 +169,8 @@ describe('speech', () => {
  * A simulator, a client connected to it, and an Announcer whose clips are
  * served by the real router on a real port.
  */
-async function harness({ tts, timings, baseUrl } = {}) {
-  const device = new MockHeosDevice({ tickMs: 40 });
+async function harness({ tts, timings, baseUrl, device: deviceOptions } = {}) {
+  const device = new MockHeosDevice({ tickMs: 40, ...deviceOptions });
   const { host, port } = await device.start();
   const client = new HeosClient({ host, port });
   await client.connect();
@@ -612,6 +612,82 @@ describe('announcer when the speaker misbehaves', () => {
       h.manager.dropEvent = () => false;
       assert.equal(result.phase, 'done');
       assert.equal((await h.client.getPlayerState(pid)).volume, 15);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a speaker that is slow to start is not mistaken for one that has finished', async () => {
+    // Switching source reports the new stream and a stop straight away, then
+    // spends a while fetching before it plays. That stop is not the clip
+    // ending — however long the fetch takes.
+    const h = await harness({ device: { bufferMs: 900 } });
+    try {
+      const pid = h.pid('Living Room');
+      const music = await startMusic(h, 'Living Room', { volume: 20 });
+
+      const timeline = [];
+      h.manager.on('heos-event', (event) => {
+        if (Number(event.pid) !== pid) return;
+        if (event.type === 'player_state_changed') timeline.push(event.state);
+        if (event.type === 'player_volume_changed' && event.level === 20) timeline.push('restored');
+      });
+
+      const started = Date.now();
+      const result = await h.announce({ pids: [pid], volume: 60 });
+      const elapsed = Date.now() - started;
+
+      assert.equal(result.phase, 'done');
+      assert.ok(
+        timeline.indexOf('play') !== -1 && timeline.indexOf('play') < timeline.indexOf('restored'),
+        `the clip must play before the room is restored; saw ${timeline.join(' → ')}`,
+      );
+      assert.ok(elapsed >= 900 + result.durationMs, `restored after ${elapsed}ms: before the clip could have played`);
+      const restored = await h.client.getPlayerState(pid);
+      assert.equal(restored.nowPlaying.song, music.nowPlaying.song);
+      assert.equal(restored.volume, 20);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a clip still playing when we stop waiting for it is stopped, not left running', async () => {
+    // An upload that does not state its length is given a ceiling. When that
+    // expires the room is restored — which must include silencing the clip.
+    const h = await harness({ timings: { unknownLengthLimitMs: 400, endGraceMs: 100 } });
+    try {
+      const pid = h.pid('Kitchen');
+      await h.client.setVolume(pid, 15);
+      // Looks like an MP3 to both sides; the simulator plays it for ~3 seconds.
+      const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(48_000)]);
+
+      await h.announcer.announceAudio({ buffer: mp3, pids: [pid], volume: 60, resume: false });
+      assert.equal(h.announcer.current.durationMs, null);
+      await h.announcer.finished;
+
+      const after = await h.client.getPlayerState(pid);
+      assert.equal(after.state, 'stop', 'the announcement must not carry on after it is reported finished');
+      assert.equal(after.volume, 15);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a room listening to another room\'s line input goes back to that same input', async () => {
+    const h = await harness();
+    try {
+      const kitchen = h.pid('Kitchen');
+      const living = h.pid('Living Room');
+      // The turntable is plugged into the Living Room; the Kitchen is listening to it.
+      await h.client.playInput({ pid: kitchen, input: 'inputs/aux_in_1', sourcePid: living });
+      const before = await h.client.getPlayerState(kitchen);
+      assert.match(before.nowPlaying.station, /Living Room/);
+
+      await h.announce({ pids: [kitchen], volume: 40 });
+
+      const after = await h.client.getPlayerState(kitchen);
+      assert.equal(after.state, 'play');
+      assert.equal(after.nowPlaying.station, before.nowPlaying.station, 'not the Kitchen\'s own, silent, input');
     } finally {
       await h.close();
     }

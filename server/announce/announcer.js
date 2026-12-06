@@ -13,7 +13,8 @@
  *
  * Step 3 is the delicate one: the protocol does not say "the stream ended",
  * and the order of state events around a source change is not documented. See
- * `#waitForEnd` for how the end is recognised without trusting any one signal.
+ * `#waitForEnd` for how "accepted the stream", "is playing" and "has finished"
+ * are told apart.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -28,8 +29,12 @@ const MAX_URL_LENGTH = 255;
 const DEFAULT_TIMINGS = {
   /** How long after a clip's stated length we stop waiting for the player to say so. */
   endGraceMs: 4000,
-  /** If a player never signals that it started, assume it did after this long. */
-  startTimeoutMs: 8000,
+  /**
+   * How long to wait for evidence that the clip is playing before asking the
+   * player outright. Generous on purpose: giving up early cuts off a speaker
+   * that is merely slow to buffer, while waiting only delays a failed one.
+   */
+  startTimeoutMs: 15_000,
   /** Ceiling for clips that do not state their own length (MP3, M4A, FLAC). */
   unknownLengthLimitMs: 10 * 60_000,
   /** A "stopped" report is only believed if the player still says so this much later. */
@@ -241,6 +246,8 @@ export class Announcer extends EventEmitter {
       state.targets.map(async (target) => {
         try {
           target.snapshot = await client.getPlayerState(target.pid);
+          // Captured now: our own clip is about to replace what the room is on.
+          target.inputSource = client.inputSourceFor(target.pid, target.snapshot.nowPlaying?.mid);
           target.levels = await Promise.all(
             target.members.map(async (pid) => {
               const member = pid === target.pid ? target.snapshot : await client.getPlayerState(pid);
@@ -323,26 +330,34 @@ export class Announcer extends EventEmitter {
   /**
    * Resolve when `pid` has finished playing the clip.
    *
-   * Nothing in the protocol says so directly, so several signals are combined
-   * and none is trusted alone:
+   * Nothing in the protocol says so directly, and the order of events around a
+   * source change is not documented, so two different things are tracked and
+   * kept apart:
    *
-   * - **Started** is any sign of life after the play command: a `play` state,
-   *   a now-playing change, or a progress tick. A player that was already
-   *   playing may never report `play` again, so that event cannot be required.
-   * - **Ended** is a stop/pause report — but only once started, and only if
-   *   the player still says it is not playing a moment later. Switching source
-   *   can emit a transient stop right before the new stream begins, and
-   *   believing that one would cut the announcement off after a few hundred
-   *   milliseconds.
-   * - **A timer** backs both: the clip's own length plus a grace period, so a
-   *   device that never reports the end still gets its room back.
+   * - **Switched**: the player reported a new now-playing after our command.
+   *   That proves it accepted the stream — not that anything is audible yet. A
+   *   speaker typically announces the switch, reports a stop as it drops the
+   *   old source, and only then spends a while fetching and buffering.
+   * - **Playing**: actual evidence of sound — a `play` state, or a progress
+   *   tick after the switch (ticks before it belong to the old track).
+   *
+   * A stop only means "the clip ended" once the clip is known to have been
+   * playing. Before that it is the old source going away, however long the
+   * buffering takes; treating it as the end would restore the room before the
+   * announcement had made a sound. Even then a stop is re-checked a moment
+   * later, in case it is a blip.
+   *
+   * Timers back every stage, so a silent speaker still gets its room back: if
+   * there is no evidence of playback after a while we ask the player outright,
+   * and once playing, the clip's own length plus a grace period is the limit.
    */
   #waitForEnd(client, pid, clip, signal) {
     let settle;
     const promise = new Promise((resolve) => {
       settle = resolve;
     });
-    let started = false;
+    let switched = false;
+    let playing = false;
     let done = false;
     let startTimer = null;
     let endTimer = null;
@@ -359,11 +374,14 @@ export class Announcer extends EventEmitter {
       settle({ outcome, detail });
     };
 
-    const markStarted = () => {
-      if (started) return;
-      started = true;
+    const markPlaying = () => {
+      if (playing) return;
+      playing = true;
       clearTimeout(startTimer);
-      endTimer = setTimeout(() => finish('timeout'), (clip.durationMs ?? this.timings.unknownLengthLimitMs) + this.timings.endGraceMs);
+      endTimer = setTimeout(
+        () => finish('timeout'),
+        (clip.durationMs ?? this.timings.unknownLengthLimitMs) + this.timings.endGraceMs,
+      );
     };
 
     const confirmStopped = () => {
@@ -382,18 +400,20 @@ export class Announcer extends EventEmitter {
       switch (event.type) {
         case 'player_state_changed':
           if (event.state === 'play') {
-            markStarted();
+            markPlaying();
             clearTimeout(confirmTimer);
-          } else if (started) {
+          } else if (playing) {
             confirmStopped();
           }
+          // A stop with no evidence of playback is the old source being
+          // dropped while the clip is still being fetched: not an ending.
           break;
         case 'player_now_playing_progress':
-          markStarted();
+          if (switched) markPlaying();
           break;
         case 'player_now_playing_changed':
-          if (!started) {
-            markStarted();
+          if (!switched) {
+            switched = true;
             break;
           }
           // Something else began after our clip did. If it is a track from the
@@ -414,7 +434,21 @@ export class Announcer extends EventEmitter {
     };
 
     const onAbort = () => finish('cancelled');
-    startTimer = setTimeout(markStarted, this.timings.startTimeoutMs);
+
+    // No sign of playback for a long time. Rather than guess, ask: a player
+    // that says it is playing gets the full clip length from here; one that
+    // does not either never started or came and went without telling us.
+    startTimer = setTimeout(async () => {
+      let state = null;
+      try {
+        state = await client.getPlayState(pid);
+      } catch {
+        /* treat an unreachable player as not playing */
+      }
+      if (done) return;
+      if (state === 'play') markPlaying();
+      else finish('timeout');
+    }, this.timings.startTimeoutMs);
 
     this.manager.on('heos-event', onEvent);
     if (signal.aborted) onAbort();
@@ -428,7 +462,12 @@ export class Announcer extends EventEmitter {
     const before = target.snapshot;
     const quiet = (action) => action.catch(() => {});
 
-    if (target.outcome === 'cancelled') await quiet(client.setPlayState(target.pid, 'stop'));
+    // If we are the ones ending it — cancelled, or we stopped waiting — the
+    // clip may still be sounding. Silence it before anything is put back, or it
+    // would carry on at the restored volume after being reported finished.
+    if (target.outcome === 'cancelled' || target.outcome === 'timeout') {
+      await quiet(client.setPlayState(target.pid, 'stop'));
+    }
 
     if (state.volume !== null) {
       for (const { pid, volume, muted } of target.levels) {
@@ -445,7 +484,9 @@ export class Announcer extends EventEmitter {
     const mid = now.mid ?? '';
     const replay = async () => {
       if (now.type === 'song' && now.qid) return client.playQueueItem(target.pid, now.qid);
-      if (mid.startsWith('inputs/')) return client.playInput({ pid: target.pid, input: mid });
+      if (mid.startsWith('inputs/')) {
+        return client.playInput({ pid: target.pid, input: mid, sourcePid: target.inputSource });
+      }
       if (/^https?:\/\//i.test(mid)) return client.playUrl(target.pid, mid);
       if (now.sid && mid) {
         return client.addToQueue({ pid: target.pid, sid: now.sid, mid, name: now.station ?? now.song, isStation: true });

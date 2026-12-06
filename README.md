@@ -168,6 +168,9 @@ placeholder is never used for real speakers.
   `localhost`. A phone opening the app at `http://192.168.x.x:3000` can type an announcement or send
   a file, but cannot record one.
 - **A resumed track starts from its beginning.** The HEOS protocol has no seek command.
+- **A line input borrowed from another room** is resumed correctly if it was selected in this app.
+  HEOS reports only the input's name, not whose it is, so one chosen from another controller comes
+  back as the room's own input of that name.
 - **Rooms are not sample-synchronised** unless they are grouped: each output fetches and plays the
   clip on its own, so adjacent rooms can be a fraction of a second apart. Group them first if that
   matters.
@@ -177,11 +180,14 @@ placeholder is never used for real speakers.
   would save the first one's clip and volume as "what the room was doing" and restore to that.
 
 The delicate part is knowing when a clip has finished, because the protocol never says so and the
-order of state events around a source change is undocumented. `server/announce/announcer.js` treats
-any sign of life as "started", believes a "stopped" report only if the player still says so a moment
-later (switching source emits a stray one that would otherwise cut the announcement off), and backs
-both with a timer set from the clip's own length — so a speaker that reports nothing at all still
-gets its room back.
+order of state events around a source change is undocumented. `server/announce/announcer.js` keeps
+two things apart: a player having *accepted* the stream (it reports a new now-playing) and a player
+actually *playing* it (a `play` state, or progress ticks after the switch). A speaker typically
+announces the switch, reports a stop as it drops the old source, and only then spends a while
+buffering — so a stop means "the clip ended" only once the clip is known to have been playing, and
+even then only if the player still says so a moment later. Timers back every stage, so a speaker
+that reports nothing at all still gets its room back, and a clip that outlasts its limit is stopped
+rather than left running.
 
 ## How it is put together
 
@@ -247,7 +253,7 @@ npm run test:unit     # protocol, client, launch and announcement tests — no b
 npm run test:browser  # the UI, driven in Chromium
 ```
 
-72 tests across five files:
+75 tests across five files:
 
 - `protocol.test.js` — command encoding and response parsing.
 - `client.test.js` — boots the simulator on a real socket and drives the real client through
@@ -259,7 +265,8 @@ npm run test:browser  # the UI, driven in Chromium
 - `announce.test.js` — runs announcements against the simulator, which fetches each clip over HTTP
   as a speaker would: rooms that were playing, paused, idle, on radio, on a line input and grouped
   are each restored correctly; cancelling; a listener taking the room over mid-announcement; and
-  speakers that cannot fetch the clip, never report that it started, or never report that it ended.
+  speakers that cannot fetch the clip, are slow to start it, never report that it started, never
+  report that it ended, or are still playing it when the time limit runs out.
   Also WAV parsing, audio sniffing, and that announcement text cannot reach a shell.
 - `browser.test.js` — drives the real UI in Chromium against the real server: the browse hierarchy,
   the action sheet, the mini player, live progress from device events, search, volume interaction,
