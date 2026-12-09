@@ -26,7 +26,7 @@ export class JsonFile {
 
   /**
    * Read the file. A missing file yields defaults (and writes nothing); a file
-   * that is not valid JSON is renamed to `<file>.corrupt-<timestamp>` and
+   * that is not a valid JSON object is renamed to `<file>.corrupt-<timestamp>` and
    * defaults are used.
    * @returns {Promise<object>}
    */
@@ -35,19 +35,26 @@ export class JsonFile {
     try {
       text = await readFile(this.#filePath, 'utf8');
     } catch (err) {
-      if (err.code === 'ENOENT') {
-        this.#value = this.#defaults();
-        return this.#value;
-      }
-      throw err;
+      // A data file must never stop the server starting. Missing is normal;
+      // anything else (a directory, no permission, ...) is worth a warning.
+      if (err.code !== 'ENOENT') console.warn(`[store] cannot read ${this.#filePath} (${err.code ?? err.message}); using defaults`);
+      this.#value = this.#defaults();
+      return this.#value;
     }
+    let parsed;
     try {
-      this.#value = JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
+      parsed = undefined;
+    }
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      this.#value = parsed;
+    } else {
+      // Not valid JSON, or valid JSON that is not an object: set it aside.
       try {
         await rename(this.#filePath, `${this.#filePath}.corrupt-${Date.now()}`);
-      } catch {
-        /* best effort: still fall back to defaults */
+      } catch (err) {
+        console.warn(`[store] cannot set aside corrupt ${this.#filePath} (${err.code ?? err.message})`);
       }
       this.#value = this.#defaults();
     }

@@ -1,7 +1,7 @@
 /** JsonFile: the small atomic JSON store behind profiles, approvals and caches. */
 
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -53,6 +53,34 @@ test('a corrupt file is set aside and defaults are used', async () => {
     const names = await readdir(dir);
     assert.equal(names.filter((n) => /^x\.json\.corrupt-\d+$/.test(n)).length, 1);
     assert.ok(!names.includes('x.json'));
+  });
+});
+
+for (const [label, content] of [['null', 'null'], ['an array', '[]'], ['a number', '5'], ['a string', '"x"'], ['an empty file', '']]) {
+  test(`${label} is treated as corrupt`, async () => {
+    await withDir(async (dir) => {
+      const filePath = path.join(dir, 'x.json');
+      await writeFile(filePath, content);
+      const file = new JsonFile(filePath, () => ({ ok: true }));
+      assert.deepEqual(await file.load(), { ok: true });
+      assert.equal((await readdir(dir)).filter((n) => /^x\.json\.corrupt-\d+$/.test(n)).length, 1);
+      await file.update((d) => {
+        d.more = 1;
+      });
+      assert.deepEqual(file.value, { ok: true, more: 1 });
+    });
+  });
+}
+
+test('an unreadable path (a directory) falls back to defaults without throwing', async (t) => {
+  await withDir(async (dir) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const filePath = path.join(dir, 'x.json');
+    await mkdir(filePath);
+    const file = new JsonFile(filePath, () => ({ ok: true }));
+    assert.deepEqual(await file.load(), { ok: true });
+    assert.equal(warn.mock.callCount(), 1);
+    assert.match(String(warn.mock.calls[0].arguments[0]), /x\.json/);
   });
 });
 
