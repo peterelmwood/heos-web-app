@@ -370,6 +370,43 @@ export class HeosClient extends EventEmitter {
   }
 
   /**
+   * Run a query against every criteria a service advertises and merge the
+   * results. The CLI only searches one criteria per command, so this fans out
+   * (the connection serialises the commands). Each item lists the criteria
+   * names that returned it in `matchedBy`; a criteria that fails is reported in
+   * `groups` rather than failing the whole search.
+   */
+  async searchAll({ sid, query, start = 0, count = 25 }) {
+    const criteria = await this.getSearchCriteria(sid);
+    const settled = await Promise.allSettled(
+      criteria.map((entry) => this.search({ sid, query, scid: entry.scid, start, count })),
+    );
+
+    const byKey = new Map();
+    const groups = criteria.map((entry, index) => {
+      const outcome = settled[index];
+      if (outcome.status === 'rejected') {
+        return { scid: entry.scid, name: entry.name, total: 0, error: outcome.reason?.message ?? String(outcome.reason) };
+      }
+      for (const item of outcome.value.items) {
+        const existing = byKey.get(item.key);
+        if (existing) existing.matchedBy.push(entry.name);
+        else byKey.set(item.key, { ...item, matchedBy: [entry.name] });
+      }
+      return { scid: entry.scid, name: entry.name, total: outcome.value.total ?? outcome.value.items.length };
+    });
+
+    const items = [...byKey.values()];
+    return {
+      sid: Number(sid),
+      query,
+      items,
+      groups,
+      total: items.length,
+    };
+  }
+
+  /**
    * Queue or play browsed media. Mirrors the mobile app's action sheet.
    *
    * @param {object} params

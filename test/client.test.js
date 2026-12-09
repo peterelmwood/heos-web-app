@@ -87,6 +87,41 @@ test('search returns matches for the selected criteria', async () => {
   }
 });
 
+test('searchAll merges every criteria and tags what each result matched', async () => {
+  const criteria = await client.getSearchCriteria(SOURCE_IDS.LOCAL_MUSIC);
+  const separately = await Promise.all(
+    criteria.map((entry) => client.search({ sid: SOURCE_IDS.LOCAL_MUSIC, query: 'night', scid: entry.scid })),
+  );
+  const expectedKeys = new Set(separately.flatMap((result) => result.items.map((item) => item.key)));
+
+  const results = await client.searchAll({ sid: SOURCE_IDS.LOCAL_MUSIC, query: 'night' });
+  assert.deepEqual(new Set(results.items.map((item) => item.key)), expectedKeys);
+  assert.equal(results.groups.length, criteria.length);
+  for (const item of results.items) {
+    assert.ok(item.matchedBy.length > 0);
+    for (const name of item.matchedBy) assert.ok(criteria.some((entry) => entry.name === name));
+  }
+  const tracks = results.items.filter((item) => item.matchedBy.includes('Track'));
+  assert.ok(tracks.length > 0);
+  for (const item of tracks) assert.equal(item.type, 'song');
+});
+
+test('searchAll keeps results from criteria that succeed when another fails', async () => {
+  const original = client.search;
+  client.search = async (params) => {
+    if (Number(params.scid) === 1) throw new Error('criteria unsupported');
+    return original.call(client, params);
+  };
+  try {
+    const results = await client.searchAll({ sid: SOURCE_IDS.LOCAL_MUSIC, query: 'night' });
+    assert.ok(results.items.length > 0);
+    const failed = results.groups.find((group) => group.scid === 1);
+    assert.equal(failed.error, 'criteria unsupported');
+  } finally {
+    client.search = original;
+  }
+});
+
 test('add_to_queue criteria behave like the mobile action sheet', async () => {
   const albums = await client.browse({ sid: SOURCE_IDS.LOCAL_MUSIC, cid: 'albums' });
   const album = albums.items[0];
