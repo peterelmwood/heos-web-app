@@ -675,3 +675,112 @@ describe('HeadStart', () => {
     assert.equal(timers.length, 1);
   });
 });
+
+describe('HeadStart walk limits and scheduling', () => {
+  const song = (n) => ({ type: 'song', container: false, mid: `m${n}`, sid: 1, name: `S${n}`, artist: 'A' });
+  const box = (sid, cid) => ({ type: 'container', container: true, sid, cid, name: cid });
+
+  /** Fake client over a `{ 'sid:cid': items | Error }` tree; honours start/count. */
+  const fake = (tree, { gate } = {}) => {
+    const calls = [];
+    return {
+      calls,
+      async browse({ sid, cid, start = 0, count = 100 }) {
+        calls.push(`${sid}:${cid ?? ''}`);
+        if (gate) await gate;
+        const node = tree[`${sid}:${cid ?? ''}`] ?? [];
+        if (node instanceof Error) throw node;
+        return { items: node.slice(start, start + count), total: node.length };
+      },
+    };
+  };
+  const stub = () => {
+    const checked = [];
+    return { checked, check: async (songs, options) => { assert.equal(options.priority, 'background'); checked.push(...songs); } };
+  };
+  const timers = () => {
+    const list = [];
+    return { list, setTimer: (fn, ms) => { const t = { fn, ms }; list.push(t); return t; }, clearTimer: () => {} };
+  };
+  const make = (client, content, extra = {}) =>
+    new HeadStart({ getClient: () => client, content, setTimer: () => 0, clearTimer: () => {}, ...extra });
+  const quiet = async (fn) => {
+    const warn = console.warn;
+    console.warn = () => {};
+    try { return await fn(); } finally { console.warn = warn; }
+  };
+
+  test('a failed source does not stop later sources', async () => {
+    const client = fake({
+      '1025:': new Error('boom'),
+      '1028:': [song(1)],
+      '1026:': [song(2)],
+      '1024:': [box(5000, 'srv')],
+      '5000:': [song(3)],
+    });
+    const content = stub();
+    await quiet(() => make(client, content).runOnce());
+    for (const key of ['1025:', '1028:', '1026:', '1024:', '5000:']) assert.ok(client.calls.includes(key), key);
+    assert.deepEqual(content.checked.map((s) => s.mid).sort(), ['m1', 'm2', 'm3']);
+  });
+
+  test('stops at 2000 songs', async () => {
+    const tree = { '1025:': Array.from({ length: 30 }, (_, i) => box(1025, `c${i}`)) };
+    for (let i = 0; i < 30; i += 1) tree[`1025:c${i}`] = Array.from({ length: 100 }, (_, n) => song(i * 100 + n));
+    const client = fake(tree);
+    const content = stub();
+    const result = await make(client, content).runOnce();
+    assert.equal(result.songs, 2000);
+    assert.equal(content.checked.length, 2000);
+    assert.ok(!client.calls.includes('1025:c20'));
+    assert.ok(!client.calls.includes('1028:'));
+  });
+
+  test('does not browse past depth 6, and a loop ends', async () => {
+    const tree = { '1025:': [box(1025, 'c1')] };
+    for (let i = 1; i < 12; i += 1) tree[`1025:c${i}`] = [box(1025, `c${i + 1}`)];
+    tree['1026:'] = [box(1026, 'loop')];
+    tree['1026:loop'] = [box(1026, 'loop')];
+    const client = fake(tree);
+    await make(client, stub()).runOnce();
+    assert.ok(client.calls.includes('1025:c6'));
+    assert.ok(!client.calls.includes('1025:c7'));
+    assert.equal(client.calls.filter((c) => c === '1026:loop').length, 1);
+  });
+
+  test('Local Music: own-sid servers walk from root, same-sid items as containers', async () => {
+    const client = fake({
+      '1024:': [box(7000, 'ignored'), box(1024, 'songs')],
+      '7000:': [song(1)],
+      '1024:songs': [song(2)],
+    });
+    const content = stub();
+    await make(client, content).runOnce();
+    assert.ok(client.calls.includes('7000:'));
+    assert.ok(!client.calls.includes('7000:ignored'));
+    assert.ok(client.calls.includes('1024:songs'));
+    assert.deepEqual(content.checked.map((s) => s.mid).sort(), ['m1', 'm2']);
+  });
+
+  test('after a run the next timer uses everyMs', async () => {
+    const t = timers();
+    const headStart = make(fake({}), stub(), { firstDelayMs: 5, everyMs: 777, setTimer: t.setTimer, clearTimer: t.clearTimer });
+    headStart.start();
+    await t.list[0].fn();
+    assert.equal(t.list.length, 2);
+    assert.equal(t.list[1].ms, 777);
+  });
+
+  test('stop() during a run schedules nothing further', async () => {
+    const t = timers();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const headStart = make(fake({ '1025:': [song(1)] }, { gate }), stub(), { setTimer: t.setTimer, clearTimer: t.clearTimer });
+    headStart.start();
+    const running = t.list[0].fn();
+    headStart.stop();
+    release();
+    await running;
+    assert.equal(t.list.length, 1);
+  });
+});
