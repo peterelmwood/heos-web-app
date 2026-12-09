@@ -511,6 +511,24 @@ describe('playForKid (unit)', () => {
     assert.equal((await resolveContainerSongs(client, { sid: 1, cid: 'big' })).length, 500);
   });
 
+  test('a source that returns short pages is walked to its total, and a song on page 3 is found', async () => {
+    const all = Array.from({ length: 120 }, (_, i) => song(`s${i}`));
+    const starts = [];
+    // Pages are capped at 50 whatever count asks for, but total says 120.
+    const short = {
+      ...fakeClient({}),
+      browse: async ({ start = 0 }) => { starts.push(start); return { items: all.slice(start, start + 50), total: all.length }; },
+    };
+    const songs = await resolveContainerSongs(short, { sid: 1, cid: 'c' });
+    assert.equal(songs.length, 120);
+    assert.deepEqual(songs.map((item) => item.name), all.map((item) => item.name));
+    assert.deepEqual(starts, [0, 50, 100]);
+
+    const result = await playForKid({ client: short, content: fakeContent({}), body: { pid: 1, sid: 1, cid: 'c', mid: 's110', action: 'PLAY_NOW' } });
+    assert.deepEqual(result, { ok: true, played: 'song' });
+    assert.deepEqual(short.added.map((entry) => entry.mid), ['s110']);
+  });
+
   test('a self-referencing container and a deep song-less tree both end after a bounded number of browses', async () => {
     let calls = 0;
     const loop = { items: [{ name: 'self', cid: 'loop', container: true, type: 'album', sid: 1 }, song('s')] };

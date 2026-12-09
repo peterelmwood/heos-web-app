@@ -69,11 +69,15 @@ export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CO
     const key = `${containerSid}:${containerCid}`;
     if (depth > maxDepth || visited.has(key)) return;
     visited.add(key);
-    for (let start = 0; songs.length < cap; start += PAGE) {
+    for (let start = 0; songs.length < cap; ) {
       if (browses >= maxBrowses) return;
       browses += 1;
       const page = await client.browse({ sid: containerSid, cid: containerCid, start, count: PAGE });
       const items = page.items ?? [];
+      // Sources may return fewer than asked for: advance by what came back.
+      start += items.length;
+      const total = Number(page.total);
+      const totalKnown = Number.isFinite(total) && total > 0;
       for (const item of items) {
         if (songs.length >= cap || browses >= maxBrowses) return;
         if (item.container) {
@@ -82,7 +86,8 @@ export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CO
           songs.push({ ...item, sid: item.sid ?? containerSid, cid: containerCid });
         }
       }
-      if (items.length < PAGE || (page.total && start + PAGE >= page.total)) return;
+      // A short page only means "the end" when no total says otherwise.
+      if (items.length === 0 || (totalKnown ? start >= total : items.length < PAGE)) return;
     }
   };
   await walk(sid, cid, 0);
