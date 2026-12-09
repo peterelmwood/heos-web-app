@@ -1,4 +1,5 @@
 /** Kid filtering and adult annotation for browse, search and queue responses. */
+import { ADD_CRITERIA } from '../heos/protocol.js';
 
 /**
  * Keep only what a kid may see. Blocked items are dropped and counted; items
@@ -40,4 +41,116 @@ export function presentList(result, { kid, content, raw = false }) {
   if (!kid) return { ...result, items: annotateForAdult(result.items, content) };
   const { items, hidden, checking } = filterForKid(result.items, content);
   return { ...result, items, hidden, checking, ...(raw ? { rawReturned: result.items?.length ?? 0 } : {}) };
+}
+
+// ---------------------------------------------------------------- playing
+
+export const KID_PLAY_WAIT_MS = 10_000;
+export const KID_CONTAINER_CAP = 500;
+const PAGE = 100;
+const NOT_AVAILABLE = 'Not available on this profile';
+
+/** A 403 the error middleware renders as `{ error, ...details }`. */
+const refusal = (message, details) => Object.assign(new Error(message), { statusCode: 403, details });
+
+/**
+ * Every song under a container, in album order: pages `browse` 100 at a time,
+ * descends into child containers depth-first and stops at 500 songs. Each song
+ * is stamped with the `cid` of the container it was found in.
+ */
+export async function resolveContainerSongs(client, { sid, cid }, cap = KID_CONTAINER_CAP) {
+  const songs = [];
+  const walk = async (containerSid, containerCid) => {
+    for (let start = 0; songs.length < cap; start += PAGE) {
+      const page = await client.browse({ sid: containerSid, cid: containerCid, start, count: PAGE });
+      const items = page.items ?? [];
+      for (const item of items) {
+        if (songs.length >= cap) return;
+        if (item.container) {
+          if (item.cid) await walk(item.sid ?? containerSid, item.cid);
+        } else if (item.mid && (item.type === 'song' || item.type === undefined)) {
+          songs.push({ ...item, sid: item.sid ?? containerSid, cid: containerCid });
+        }
+      }
+      if (items.length < PAGE || (page.total && start + PAGE >= page.total)) return;
+    }
+  };
+  await walk(sid, cid);
+  return songs;
+}
+
+/** Look the items up at kid priority, but give up waiting after `waitMs`; whatever is still unrated stays 'checking'. */
+export async function checkWithin(content, items, waitMs) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, waitMs); });
+  try {
+    await Promise.race([Promise.resolve(content.check(items, { priority: 'kid' })).catch(() => {}), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const allowedNow = (content, item) => content.kidStatus(item) === 'allowed';
+
+/** Find one song in its container, so a kid cannot name a different song than the one they play. */
+async function findSong(client, { sid, cid, mid }) {
+  const songs = await resolveContainerSongs(client, { sid, cid });
+  return songs.find((item) => String(item.mid) === String(mid));
+}
+
+/**
+ * The kid version of `POST /play`. Songs and containers are only played when
+ * every song is allowed; throws `statusCode 403` errors otherwise.
+ */
+export async function playForKid({ client, content, body, waitMs = KID_PLAY_WAIT_MS }) {
+  const { pid, sid, cid, mid, action = 'PLAY_NOW', name, artist, album, isStation, input } = body ?? {};
+
+  if (input) {
+    await client.playInput({ pid, input, sourcePid: cid || undefined });
+    return { ok: true, played: 'input' };
+  }
+
+  const aid = ADD_CRITERIA[action];
+  if (!aid) throw Object.assign(new Error(`Unknown action ${action}`), { statusCode: 400 });
+
+  if (isStation) {
+    if (!allowedNow(content, { type: 'station', name })) throw refusal(NOT_AVAILABLE);
+    await client.addToQueue({ pid, sid, cid, mid, aid, name, isStation: true });
+    return { ok: true, played: 'station' };
+  }
+
+  if (mid) {
+    // With a container we look the song up ourselves; without one (search hits) we only have what the client says.
+    const song = cid ? await findSong(client, { sid, cid, mid }) : { type: 'song', name, artist, album };
+    if (!song) throw refusal(NOT_AVAILABLE);
+    await checkWithin(content, [song], waitMs);
+    if (!allowedNow(content, song)) throw refusal(NOT_AVAILABLE);
+    await client.addToQueue({ pid, sid, cid, mid, aid });
+    return { ok: true, played: 'song' };
+  }
+
+  if (!cid) throw refusal(NOT_AVAILABLE);
+  if (content.kidStatus({ type: 'album', name, artist }) === 'blocked') throw refusal(NOT_AVAILABLE);
+
+  const songs = await resolveContainerSongs(client, { sid, cid });
+  await checkWithin(content, songs, waitMs);
+  const allowed = songs.filter((song) => allowedNow(content, song));
+  if (!allowed.length) {
+    throw refusal('Nothing here is available on this profile yet', { queued: 0, total: songs.length });
+  }
+
+  const add = (song, criteria) => client.addToQueue({ pid, sid: song.sid, cid: song.cid, mid: song.mid, aid: criteria });
+  const reversed = [...allowed].reverse();
+  if (aid === ADD_CRITERIA.PLAY_NOW) {
+    await add(allowed[0], ADD_CRITERIA.PLAY_NOW);
+    for (const song of reversed.slice(0, -1)) await add(song, ADD_CRITERIA.PLAY_NEXT);
+  } else if (aid === ADD_CRITERIA.PLAY_NEXT) {
+    for (const song of reversed) await add(song, ADD_CRITERIA.PLAY_NEXT);
+  } else if (aid === ADD_CRITERIA.ADD_TO_END) {
+    for (const song of allowed) await add(song, ADD_CRITERIA.ADD_TO_END);
+  } else {
+    await add(allowed[0], ADD_CRITERIA.REPLACE_AND_PLAY);
+    for (const song of allowed.slice(1)) await add(song, ADD_CRITERIA.ADD_TO_END);
+  }
+  return { ok: true, queued: allowed.length, total: songs.length };
 }

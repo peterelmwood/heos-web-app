@@ -8,6 +8,7 @@ import { after, before, describe, test } from 'node:test';
 
 import { Profiles } from '../server/profiles/profiles.js';
 import { JsonFile } from '../server/store/json-file.js';
+import { playForKid, resolveContainerSongs } from '../server/api/kids.js';
 import { until, withServer } from './helpers.js';
 
 // Ports 3431-3439 are reserved for this file. Task 6 uses 3431-3433.
@@ -336,5 +337,226 @@ describe('browse, search and queue filtering', () => {
     assert.equal(view.hidden, 3);
     assert.equal(view.items.length, 4);
     assert.equal((await call('GET', `/players/${pid}/queue`)).body.items.length, 7);
+  });
+});
+
+describe('kid playback gate (server)', () => {
+  const TUNEIN = 3;
+  let call;
+  let kid;
+  let release;
+  let pid;
+  let cid;
+  const BLOCKED = ['Afterparty', 'Bubblegum Static', 'Supercut'];
+
+  const titles = async (who = call) => (await who('GET', `/players/${pid}/queue`)).body.items.map((item) => item.song ?? item.name);
+
+  before(async () => {
+    let baseUrl;
+    await new Promise((resolve, reject) => {
+      withServer({ port: 3437 }, (context) => {
+        baseUrl = context.baseUrl;
+        resolve();
+        return new Promise((done) => { release = done; });
+      }).then(() => {}, reject);
+    });
+    call = api(baseUrl);
+    const profile = (await call('POST', '/profiles', { name: 'Play Kid', kind: 'kid' })).body.profile;
+    kid = api(baseUrl, { 'X-Heos-Profile': profile.id });
+    pid = (await call('GET', '/players')).body.players[0].pid;
+    cid = await loudColoursCid(call);
+    // Let the kid-priority checks for the album finish, so views are settled.
+    await until(async () => ((await kid('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body.checking === 0 ? true : null), { timeout: 5000, message: 'checks' });
+  });
+  after(() => release?.());
+
+  const expected = async () => (await call('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body.items
+    .map((item) => item.name).filter((name) => !BLOCKED.includes(name));
+  const play = (who, action) => who('POST', '/play', { pid, sid: LOCAL_MUSIC, cid, name: 'Loud Colours', action });
+  const findTrack = async (q) => (await call('GET', `/search?sid=${LOCAL_MUSIC}&q=${encodeURIComponent(q)}&scid=3`)).body.items.find((item) => item.name === q);
+
+  test('kid Play Now of Loud Colours queues the 4 allowed tracks in album order', async () => {
+    await call('DELETE', `/players/${pid}/queue`);
+    const result = await play(kid, 'PLAY_NOW');
+    assert.equal(result.status, 200);
+    assert.equal(result.body.queued, 4);
+    assert.equal(result.body.total, 7);
+    assert.deepEqual(await titles(), await expected());
+  });
+
+  test('kid Play Now with something already playing still ends in album order', async () => {
+    await call('DELETE', `/players/${pid}/queue`);
+    const seed = await findTrack('Polar Drift');
+    assert.equal((await call('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: seed.mid, action: 'REPLACE_AND_PLAY' })).status, 200);
+    assert.equal((await play(kid, 'PLAY_NOW')).status, 200);
+    assert.deepEqual(await titles(), ['Polar Drift', ...(await expected())]);
+  });
+
+  test('kid Play Next lands the album in order, on an empty queue and behind a current track', async () => {
+    await call('DELETE', `/players/${pid}/queue`);
+    assert.equal((await play(kid, 'PLAY_NEXT')).status, 200);
+    assert.deepEqual(await titles(), await expected());
+    await call('DELETE', `/players/${pid}/queue`);
+    const seed = await findTrack('Polar Drift');
+    await call('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: seed.mid, action: 'REPLACE_AND_PLAY' });
+    await call('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: (await findTrack('Signal Fire')).mid, action: 'ADD_TO_END' });
+    assert.equal((await play(kid, 'PLAY_NEXT')).status, 200);
+    assert.deepEqual(await titles(), ['Polar Drift', ...(await expected()), 'Signal Fire']);
+  });
+
+  test('kid Add to End appends the 4 allowed tracks in album order', async () => {
+    await call('DELETE', `/players/${pid}/queue`);
+    const seed = await findTrack('Polar Drift');
+    await call('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: seed.mid, action: 'REPLACE_AND_PLAY' });
+    assert.equal((await play(kid, 'ADD_TO_END')).status, 200);
+    assert.deepEqual(await titles(), ['Polar Drift', ...(await expected())]);
+  });
+
+  test('kid Replace and Play replaces the queue with the allowed tracks in order', async () => {
+    const seed = await findTrack('Polar Drift');
+    await call('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: seed.mid, action: 'REPLACE_AND_PLAY' });
+    assert.equal((await play(kid, 'REPLACE_AND_PLAY')).status, 200);
+    assert.deepEqual(await titles(), await expected());
+  });
+
+  test('a kid song: Afterparty is refused, Polar Drift plays, and forged names do not help', async () => {
+    const tracks = (await call('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body.items;
+    const afterparty = tracks.find((item) => item.name === 'Afterparty');
+    const refused = await kid('POST', '/play', { pid, sid: LOCAL_MUSIC, cid, mid: afterparty.mid, name: 'Afterparty', action: 'PLAY_NOW' });
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.error, 'Not available on this profile');
+    const forged = await kid('POST', '/play', { pid, sid: LOCAL_MUSIC, cid, mid: afterparty.mid, name: 'Polar Drift', action: 'PLAY_NOW' });
+    assert.equal(forged.status, 403);
+    const drift = await findTrack('Polar Drift');
+    const ok = await kid('POST', '/play', { pid, sid: LOCAL_MUSIC, mid: drift.mid, name: drift.name, artist: drift.artist, album: drift.album, action: 'PLAY_NOW' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.played, 'song');
+  });
+
+  test('play-url is refused for a kid and unchanged for an adult', async () => {
+    const refused = await kid('POST', '/play-url', { pid, url: 'http://127.0.0.1:9/x.mp3' });
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.error, 'Not available on this profile');
+    assert.equal((await call('POST', '/play-url', { pid, url: 'http://127.0.0.1:9/x.mp3' })).status, 200);
+  });
+
+  test('a kid cannot jump to a blocked queue entry but can jump to an allowed one', async () => {
+    assert.equal((await play(call, 'REPLACE_AND_PLAY')).status, 200);
+    const queue = (await call('GET', `/players/${pid}/queue`)).body.items;
+    const afterparty = queue.find((item) => item.song === 'Afterparty');
+    const loud = queue.find((item) => !BLOCKED.includes(item.song));
+    const refused = await kid('POST', `/players/${pid}/queue/play`, { qid: afterparty.qid });
+    assert.equal(refused.status, 403);
+    assert.equal((await kid('POST', `/players/${pid}/queue/play`, { qid: 9999 })).status, 403);
+    assert.equal((await kid('POST', `/players/${pid}/queue/play`, { qid: loud.qid })).status, 200);
+    assert.equal((await call('POST', `/players/${pid}/queue/play`, { qid: afterparty.qid })).status, 200);
+  });
+
+  test('a kid can play only approved stations', async () => {
+    const stations = (await call('GET', `/browse?sid=${TUNEIN}&cid=${encodeURIComponent('')}`)).body;
+    const found = [];
+    const walk = async (target, depth) => {
+      const result = (await call('GET', `/browse?sid=${TUNEIN}${target ? `&cid=${encodeURIComponent(target)}` : ''}`)).body;
+      for (const item of result.items) {
+        if (item.type === 'station') found.push(item);
+        else if (item.container && depth < 2) await walk(item.cid, depth + 1);
+      }
+    };
+    await walk(undefined, 0);
+    assert.ok(stations && found.length > 0);
+    const station = found[0];
+    const payload = { pid, sid: station.sid, cid: station.cid, mid: station.mid, name: station.name, isStation: true };
+    assert.equal((await kid('POST', '/play', payload)).status, 403);
+    assert.equal((await call('POST', '/kid-approvals', { item: station })).status, 200);
+    const ok = await kid('POST', '/play', payload);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.played, 'station');
+  });
+
+  test('an adult play is unchanged', async () => {
+    await call('DELETE', `/players/${pid}/queue`);
+    const result = await play(call, 'PLAY_NOW');
+    assert.equal(result.status, 200);
+    assert.equal(result.body.queued, true);
+    assert.equal((await titles()).length, 7);
+  });
+});
+
+describe('playForKid (unit)', () => {
+  const song = (name, extra = {}) => ({ type: 'song', name, artist: 'A', album: 'B', mid: name, sid: 1, container: false, ...extra });
+  const fakeContent = (statuses, { check = async () => {} } = {}) => ({
+    kidStatus: (item) => statuses[item.name] ?? statuses[item.type] ?? 'allowed',
+    check,
+  });
+  const fakeClient = (tree) => {
+    const added = [];
+    return {
+      added,
+      played: [],
+      browse: async ({ cid, start = 0, count = 100 }) => {
+        const all = tree[cid] ?? [];
+        return { items: all.slice(start, start + count), total: all.length, returned: Math.min(count, Math.max(0, all.length - start)) };
+      },
+      addToQueue: async (params) => { added.push(params); return { queued: true }; },
+      playInput: async (params) => { added.push({ input: params.input }); },
+    };
+  };
+
+  test('resolveContainerSongs recurses into child containers and caps at 500', async () => {
+    const many = Array.from({ length: 600 }, (_, i) => song(`s${i}`));
+    const client = fakeClient({ top: [song('one'), { name: 'sub', cid: 'sub', container: true, type: 'album', sid: 1 }, song('two')], sub: [song('inner')], big: many });
+    const songs = await resolveContainerSongs(client, { sid: 1, cid: 'top' });
+    assert.deepEqual(songs.map((item) => [item.name, item.cid]), [['one', 'top'], ['inner', 'sub'], ['two', 'top']]);
+    assert.equal((await resolveContainerSongs(client, { sid: 1, cid: 'big' })).length, 500);
+  });
+
+  test('a blocked (explicit-labelled) container is refused without being expanded', async () => {
+    let browsed = false;
+    const client = { ...fakeClient({}), browse: async () => { browsed = true; return { items: [] }; } };
+    const content = fakeContent({ album: 'blocked' });
+    await assert.rejects(
+      playForKid({ client, content, body: { pid: 1, sid: 1, cid: 'x', name: 'Bad [Explicit]', action: 'PLAY_NOW' } }),
+      (error) => error.statusCode === 403 && error.message === 'Not available on this profile',
+    );
+    assert.equal(browsed, false);
+  });
+
+  test('zero allowed songs is a 403 carrying queued 0 and the total', async () => {
+    const client = fakeClient({ c: [song('x'), song('y')] });
+    const content = fakeContent({ x: 'blocked', y: 'blocked' });
+    await assert.rejects(
+      playForKid({ client, content, body: { pid: 1, sid: 1, cid: 'c', action: 'PLAY_NOW' } }),
+      (error) => error.statusCode === 403 && error.message === 'Nothing here is available on this profile yet'
+        && error.details.queued === 0 && error.details.total === 2,
+    );
+    assert.equal(client.added.length, 0);
+  });
+
+  test('a lookup that never settles is cut off after the wait and counts as not allowed', async () => {
+    const client = fakeClient({ c: [song('slow'), song('fine')] });
+    const content = fakeContent({ slow: 'checking' }, { check: () => new Promise(() => {}) });
+    const started = Date.now();
+    const result = await playForKid({ client, content, waitMs: 50, body: { pid: 1, sid: 1, cid: 'c', action: 'ADD_TO_END' } });
+    assert.ok(Date.now() - started < 2000);
+    assert.deepEqual(result, { ok: true, queued: 1, total: 2 });
+    assert.deepEqual(client.added.map((entry) => entry.mid), ['fine']);
+  });
+
+  test('the four actions issue the documented call order', async () => {
+    const run = async (action) => {
+      const client = fakeClient({ c: [song('a'), song('b'), song('c')] });
+      await playForKid({ client, content: fakeContent({}), body: { pid: 1, sid: 1, cid: 'c', action } });
+      return client.added.map((entry) => `${entry.mid}:${entry.aid}`);
+    };
+    assert.deepEqual(await run('PLAY_NOW'), ['a:1', 'c:2', 'b:2']);
+    assert.deepEqual(await run('PLAY_NEXT'), ['c:2', 'b:2', 'a:2']);
+    assert.deepEqual(await run('ADD_TO_END'), ['a:3', 'b:3', 'c:3']);
+    assert.deepEqual(await run('REPLACE_AND_PLAY'), ['a:4', 'b:3', 'c:3']);
+  });
+
+  test('an input plays as before', async () => {
+    const client = fakeClient({});
+    const result = await playForKid({ client, content: fakeContent({}), body: { pid: 1, input: 'inputs/aux_in_1' } });
+    assert.deepEqual(result, { ok: true, played: 'input' });
   });
 });

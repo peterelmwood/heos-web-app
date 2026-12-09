@@ -965,12 +965,15 @@ export class MockHeosDevice extends EventEmitter {
       player.state = 'play';
     } else if (aid === 2) {
       const index = this.#currentIndex(player);
-      player.queue.splice(index === -1 ? player.queue.length : index + 1, 0, ...items);
+      // Play Next goes right after the current track; with nothing current it goes
+      // to the front (it is what plays next), and does not become "current" itself,
+      // so a run of Play Next calls stacks up in the order they arrive.
+      player.queue.splice(index === -1 ? 0 : index + 1, 0, ...items);
     } else {
       player.queue.push(...items);
     }
 
-    if ((aid === 2 || aid === 3) && !player.currentQid) {
+    if (aid === 3 && !player.currentQid) {
       player.currentQid = player.queue[0].qid;
       player.position = 0;
     }
