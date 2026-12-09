@@ -488,7 +488,7 @@ describe('playForKid (unit)', () => {
     kidStatus: (item) => statuses[item.name] ?? statuses[item.type] ?? 'allowed',
     check,
   });
-  const fakeClient = (tree) => {
+  const fakeClient = (tree, queueItems = [{ qid: 1 }]) => {
     const added = [];
     return {
       added,
@@ -497,6 +497,7 @@ describe('playForKid (unit)', () => {
         const all = tree[cid] ?? [];
         return { items: all.slice(start, start + count), total: all.length, returned: Math.min(count, Math.max(0, all.length - start)) };
       },
+      getQueue: async () => ({ items: queueItems, total: queueItems.length }),
       addToQueue: async (params) => { added.push(params); return { queued: true }; },
       playInput: async (params) => { added.push({ input: params.input }); },
     };
@@ -508,6 +509,24 @@ describe('playForKid (unit)', () => {
     const songs = await resolveContainerSongs(client, { sid: 1, cid: 'top' });
     assert.deepEqual(songs.map((item) => [item.name, item.cid]), [['one', 'top'], ['inner', 'sub'], ['two', 'top']]);
     assert.equal((await resolveContainerSongs(client, { sid: 1, cid: 'big' })).length, 500);
+  });
+
+  test('a self-referencing container and a deep song-less tree both end after a bounded number of browses', async () => {
+    let calls = 0;
+    const loop = { items: [{ name: 'self', cid: 'loop', container: true, type: 'album', sid: 1 }, song('s')] };
+    const client = { browse: async () => { calls += 1; return loop; } };
+    assert.deepEqual((await resolveContainerSongs(client, { sid: 1, cid: 'loop' })).map((item) => item.name), ['s']);
+    assert.equal(calls, 1);
+
+    calls = 0;
+    const deep = { browse: async ({ cid }) => { calls += 1; return { items: [{ name: 'n', cid: `${cid}x`, container: true, type: 'album', sid: 1 }] }; } };
+    assert.deepEqual(await resolveContainerSongs(deep, { sid: 1, cid: 'r' }), []);
+    assert.ok(calls <= 4, `depth-limited (${calls})`);
+
+    calls = 0;
+    const wide = { browse: async ({ cid }) => { calls += 1; return { items: Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, cid: `${cid}.${i}`, container: true, type: 'album', sid: 1 })) }; } };
+    await resolveContainerSongs(wide, { sid: 1, cid: 'w' });
+    assert.ok(calls <= 50, `budgeted (${calls})`);
   });
 
   test('a blocked (explicit-labelled) container is refused without being expanded', async () => {
@@ -550,6 +569,9 @@ describe('playForKid (unit)', () => {
     };
     assert.deepEqual(await run('PLAY_NOW'), ['a:1', 'c:2', 'b:2']);
     assert.deepEqual(await run('PLAY_NEXT'), ['c:2', 'b:2', 'a:2']);
+    const empty = fakeClient({ c: [song('a'), song('b'), song('c')] }, []);
+    await playForKid({ client: empty, content: fakeContent({}), body: { pid: 1, sid: 1, cid: 'c', action: 'PLAY_NEXT' } });
+    assert.deepEqual(empty.added.map((entry) => `${entry.mid}:${entry.aid}`), ['a:3', 'b:3', 'c:3']);
     assert.deepEqual(await run('ADD_TO_END'), ['a:3', 'b:3', 'c:3']);
     assert.deepEqual(await run('REPLACE_AND_PLAY'), ['a:4', 'b:3', 'c:3']);
   });

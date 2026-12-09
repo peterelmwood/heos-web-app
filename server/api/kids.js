@@ -47,6 +47,8 @@ export function presentList(result, { kid, content, raw = false }) {
 
 export const KID_PLAY_WAIT_MS = 10_000;
 export const KID_CONTAINER_CAP = 500;
+export const KID_WALK_DEPTH = 3;
+export const KID_WALK_BROWSES = 50;
 const PAGE = 100;
 const NOT_AVAILABLE = 'Not available on this profile';
 
@@ -58,16 +60,24 @@ const refusal = (message, details) => Object.assign(new Error(message), { status
  * descends into child containers depth-first and stops at 500 songs. Each song
  * is stamped with the `cid` of the container it was found in.
  */
-export async function resolveContainerSongs(client, { sid, cid }, cap = KID_CONTAINER_CAP) {
+export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CONTAINER_CAP, maxDepth = KID_WALK_DEPTH, maxBrowses = KID_WALK_BROWSES } = {}) {
   const songs = [];
-  const walk = async (containerSid, containerCid) => {
+  const visited = new Set();
+  let browses = 0;
+  // Any limit simply stops the walk; the songs found so far are used.
+  const walk = async (containerSid, containerCid, depth) => {
+    const key = `${containerSid}:${containerCid}`;
+    if (depth > maxDepth || visited.has(key)) return;
+    visited.add(key);
     for (let start = 0; songs.length < cap; start += PAGE) {
+      if (browses >= maxBrowses) return;
+      browses += 1;
       const page = await client.browse({ sid: containerSid, cid: containerCid, start, count: PAGE });
       const items = page.items ?? [];
       for (const item of items) {
-        if (songs.length >= cap) return;
+        if (songs.length >= cap || browses >= maxBrowses) return;
         if (item.container) {
-          if (item.cid) await walk(item.sid ?? containerSid, item.cid);
+          if (item.cid) await walk(item.sid ?? containerSid, item.cid, depth + 1);
         } else if (item.mid && (item.type === 'song' || item.type === undefined)) {
           songs.push({ ...item, sid: item.sid ?? containerSid, cid: containerCid });
         }
@@ -75,7 +85,7 @@ export async function resolveContainerSongs(client, { sid, cid }, cap = KID_CONT
       if (items.length < PAGE || (page.total && start + PAGE >= page.total)) return;
     }
   };
-  await walk(sid, cid);
+  await walk(sid, cid, 0);
   return songs;
 }
 
@@ -139,14 +149,21 @@ export async function playForKid({ client, content, body, waitMs = KID_PLAY_WAIT
     throw refusal('Nothing here is available on this profile yet', { queued: 0, total: songs.length });
   }
 
+  // What real HEOS does with Play Next on an empty queue is unconfirmed; Add to End gives the same end state.
+  let effective = aid;
+  if (aid === ADD_CRITERIA.PLAY_NEXT) {
+    const queue = await client.getQueue(pid, { start: 0, count: 1 });
+    if (!(queue.items?.length || queue.total)) effective = ADD_CRITERIA.ADD_TO_END;
+  }
+
   const add = (song, criteria) => client.addToQueue({ pid, sid: song.sid, cid: song.cid, mid: song.mid, aid: criteria });
   const reversed = [...allowed].reverse();
-  if (aid === ADD_CRITERIA.PLAY_NOW) {
+  if (effective === ADD_CRITERIA.PLAY_NOW) {
     await add(allowed[0], ADD_CRITERIA.PLAY_NOW);
     for (const song of reversed.slice(0, -1)) await add(song, ADD_CRITERIA.PLAY_NEXT);
-  } else if (aid === ADD_CRITERIA.PLAY_NEXT) {
+  } else if (effective === ADD_CRITERIA.PLAY_NEXT) {
     for (const song of reversed) await add(song, ADD_CRITERIA.PLAY_NEXT);
-  } else if (aid === ADD_CRITERIA.ADD_TO_END) {
+  } else if (effective === ADD_CRITERIA.ADD_TO_END) {
     for (const song of allowed) await add(song, ADD_CRITERIA.ADD_TO_END);
   } else {
     await add(allowed[0], ADD_CRITERIA.REPLACE_AND_PLAY);
