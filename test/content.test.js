@@ -20,6 +20,9 @@ describe('normalise', () => {
     assert.equal(titleLabel('Song (Radio Edit)'), 'clean');
     assert.equal(titleLabel('Song [Clean]'), 'clean');
     assert.equal(titleLabel('Song [Edited]'), 'clean');
+    assert.equal(titleLabel('Song (Explicit Version)'), 'explicit');
+    assert.equal(titleLabel('Song [Explicit Content]'), 'explicit');
+    assert.equal(titleLabel('Song [Clean] [Explicit Content]'), 'explicit');
     assert.equal(titleLabel('Zombie'), null);
   });
 
@@ -68,6 +71,11 @@ describe('normalise', () => {
     test('all clean / all explicit', () => {
       assert.equal(matchVerdict(song, [c(), c()]), 'clean');
       assert.equal(matchVerdict(song, [c({ explicit: true }), c({ explicit: true })]), 'explicit');
+    });
+    test('an unrated candidate counts as explicit', () => {
+      assert.equal(matchVerdict(song, [c({ explicit: undefined })]), 'explicit');
+      assert.equal(matchVerdict(song, [c({ explicit: null })]), 'explicit');
+      assert.equal(matchVerdict(song, [c({ explicit: 'false' })]), 'explicit');
     });
     test('mixed editions are ambiguous', () => {
       assert.equal(matchVerdict(song, [c(), c({ explicit: true })]), 'ambiguous');

@@ -43,7 +43,7 @@ export function songOf(item) {
  */
 export function titleLabel(title) {
   const labels = [...String(title ?? '').matchAll(/[[(]\s*([^\])]*?)\s*[\])]/g)].map((m) => m[1].toLowerCase());
-  if (labels.includes('explicit')) return 'explicit';
+  if (labels.some((l) => /\bexplicit\b/i.test(l))) return 'explicit';
   if (labels.some((l) => l === 'clean' || l === 'edited' || l === 'radio edit')) return 'clean';
   return null;
 }
@@ -93,12 +93,14 @@ export function matchVerdict(song, candidates) {
     normTitle(c.title) === title && artistNames(c.artist).some((n) => wanted.includes(n)));
   if (!matches.length) return 'unknown';
 
-  if (matches.some((c) => c.explicit) && matches.some((c) => !c.explicit)) {
+  // Only a literal `false` is clean; anything else (unrated) errs toward explicit.
+  const isClean = (c) => c.explicit === false;
+  if (matches.some((c) => !isClean(c)) && matches.some(isClean)) {
     const album = normAlbum(song.album);
     const sameAlbum = album ? matches.filter((c) => normAlbum(c.album ?? '') === album) : [];
     if (sameAlbum.length) matches = sameAlbum;
   }
-  const explicit = matches.filter((c) => c.explicit).length;
+  const explicit = matches.filter((c) => !isClean(c)).length;
   if (explicit === 0) return 'clean';
   return explicit === matches.length ? 'explicit' : 'ambiguous';
 }
