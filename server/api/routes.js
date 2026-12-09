@@ -214,13 +214,12 @@ export function createApiRouter() {
       res.status(400).json({ error: 'sid and q are required' });
       return;
     }
-    const result = await manager.require().search({
-      sid,
-      query: q,
-      scid: scid || undefined,
-      start: asInt(req.query.start, 0),
-      count: asInt(req.query.count, 50),
-    });
+    const client = manager.require();
+    const start = asInt(req.query.start, 0);
+    // Without a criteria, search all of them (the UI's "All" option).
+    const result = scid
+      ? await client.search({ sid, query: q, scid, start, count: asInt(req.query.count, 50) })
+      : await client.searchAll({ sid, query: q, start, count: asInt(req.query.count, 25) });
     res.json(result);
   }));
 
