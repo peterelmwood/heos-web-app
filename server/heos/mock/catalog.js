@@ -243,9 +243,12 @@ export const sources = [
 /** Physical inputs advertised per player by the AUX source. */
 export const inputs = ['inputs/aux_in_1', 'inputs/line_in_1', 'inputs/optical_in_1'];
 
+// Real HEOS pids are signed 32-bit integers and are often negative (a Denon
+// AVR-S970H reports -400641054), so one mock player has a negative pid to
+// keep code from assuming pids are positive.
 export const players = [
   { pid: 100001, name: 'Living Room', model: 'HEOS 5', version: '1.583.147', ip: '10.0.0.21', network: 'wifi', lineout: 0, serial: 'ADM0001' },
   { pid: 100002, name: 'Kitchen', model: 'HEOS 1', version: '1.583.147', ip: '10.0.0.22', network: 'wifi', lineout: 0, serial: 'ADM0002' },
   { pid: 100003, name: 'Patio', model: 'HEOS 3', version: '1.583.147', ip: '10.0.0.23', network: 'wifi', lineout: 0, serial: 'ADM0003' },
-  { pid: 100004, name: 'Study', model: 'Denon AVR-X3700H', version: '1.583.147', ip: '10.0.0.24', network: 'wired', lineout: 1, serial: 'ADM0004' },
+  { pid: -400641054, name: 'Study', model: 'Denon AVR-X3700H', version: '1.583.147', ip: '10.0.0.24', network: 'wired', lineout: 1, serial: 'ADM0004' },
 ];
