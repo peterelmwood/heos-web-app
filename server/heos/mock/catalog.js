@@ -7,6 +7,9 @@
 
 import { SOURCE_IDS } from '../protocol.js';
 
+/** Mock content-rating flags (titles on Loud Colours by Yuki & the Static). */
+export const contentFlags = { explicit: ['Afterparty', 'Bubblegum Static'], unknown: ['Supercut'] };
+
 export const art = (seed) => `/api/art/${encodeURIComponent(seed)}.svg`;
 
 const ARTISTS = [
