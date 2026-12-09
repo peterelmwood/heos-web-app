@@ -450,6 +450,42 @@ describe('ContentService', () => {
     assert.equal(events.length, 1);
   });
 
+  test('approving a song from the [Clean] album does not approve it on the [Explicit] album', async () => {
+    const { service } = await build({ Puke: 'explicit' });
+    const clean = song('Puke', 'Eminem', 'Encore [Clean]');
+    const explicit = song('Puke', 'Eminem', 'Encore [Explicit]');
+    await service.check([clean, explicit]);
+    await service.approve(clean);
+    assert.equal(service.kidStatus(clean), 'allowed');
+    assert.equal(service.kidStatus(explicit), 'blocked');
+  });
+
+  test('a slow lookup does not hold back the verdicts that are already known', async () => {
+    let releaseSlow;
+    const slow = new Promise((resolve) => { releaseSlow = resolve; });
+    const service = new ContentService({
+      checker: { lookup: async (s) => (s.title === 'Slow' ? slow : 'clean') },
+      cacheFile: new JsonFile(path.join(dir, 'cache.json'), () => ({ verdicts: {} })),
+      approvalsFile: new JsonFile(path.join(dir, 'approvals.json'), () => ({ approvals: {} })),
+      now: () => clock,
+    });
+    await service.load();
+    const events = [];
+    service.on('verdicts', (e) => events.push(e));
+    const fast = song('Fast', 'X');
+    const slowSong = song('Slow', 'X');
+    const all = service.check([fast, slowSong]);
+    // A second caller asking only for the fast song is answered without waiting for the slow one.
+    await service.check([fast]);
+    assert.equal(service.kidStatus(fast), 'allowed');
+    assert.equal(service.kidStatus(slowSong), 'checking');
+    assert.equal(events.length, 1);
+    releaseSlow('explicit');
+    await all;
+    assert.equal(service.kidStatus(slowSong), 'blocked');
+    assert.equal(events.length, 2);
+  });
+
   test('queue items (no type) are treated as songs', async () => {
     const { service } = await build({ Q: 'clean' });
     const queued = { qid: 1, mid: '9', song: 'Q', album: '', artist: 'X' };

@@ -7,10 +7,12 @@
  * Persisted documents (plain objects keyed by key):
  *   cacheFile:     { verdicts: { [songKey]: { verdict: 'clean'|'explicit'|'unknown', checkedAt: ms } } }
  *   approvalsFile: { approvals: { [approvalKey]: { label: string, kind: 'song'|'album'|'station', approvedAt: ms } } }
- *   approvalKey:   `song:<songKey>|<label>`, `album:<artist>|<album>|<label>` or `station:<name>`,
- *                  where <label> is the edition label ('clean', 'explicit' or '').
+ *   approvalKey:   `song:<songKey>|<title label>|<album label>`, `album:<artist>|<album>|<label>`
+ *                  or `station:<name>`, where a label is the edition label ('clean', 'explicit' or '').
  *
- * Emits `'verdicts'` with `{ keys }` after a `check()` stores new verdicts.
+ * Emits `'verdicts'` with `{ keys }` as verdicts are stored. Each verdict is
+ * stored as soon as its lookup finishes; lookups that finish together are
+ * stored and emitted together.
  */
 
 import { EventEmitter } from 'node:events';
@@ -29,17 +31,20 @@ const isSong = (item) => item?.type === 'song' || item?.type === undefined;
 
 /**
  * Approval keys share the artist and title normalisation used by `songKey`,
- * plus the edition label (`[Clean]`/`[Explicit]`), which normalising strips:
- * approving the clean edition must not approve the explicit one.
+ * plus the edition labels (`[Clean]`/`[Explicit]`) of the title and, for songs,
+ * the album, which normalising strips: approving the clean edition must not
+ * approve the explicit one.
  */
 const labelOf = (text) => titleLabel(text) ?? '';
 const albumKey = (artist, album) => `album:${artistNames(artist)[0] ?? ''}|${normAlbum(album)}|${labelOf(album)}`;
-const songApprovalKey = (song) => `song:${songKey(song)}|${labelOf(song.title)}`;
+const songApprovalKey = (song) => `song:${songKey(song)}|${labelOf(song.title)}|${labelOf(song.album)}`;
 
 export class ContentService extends EventEmitter {
   #checker;
   #now;
-  #inflight = new Map();
+  #inflight = new Map(); // songKey -> promise that settles once that song's verdict is stored (or its lookup failed)
+  #pending = []; // [songKey, verdict] waiting to be stored
+  #storing = null; // the running drain of #pending, if any
   #memory = new Map(); // verdicts not written to disk: the write failed, or the checker says not to persist
 
   constructor({ checker, cacheFile, approvalsFile, now = Date.now }) {
@@ -113,7 +118,9 @@ export class ContentService extends EventEmitter {
 
   /**
    * Look up every song without a rating. Keys already being looked up by
-   * another call are awaited rather than asked again.
+   * another call are awaited rather than asked again. Each song's verdict is
+   * stored as soon as its own lookup finishes, so a slow lookup never holds
+   * back the others (or a caller waiting on just one of them).
    * @param {object[]} items
    * @param {{priority?: string}} [options]
    */
@@ -131,35 +138,45 @@ export class ContentService extends EventEmitter {
       mine.set(key, songOf(item));
     }
 
-    if (mine.size) {
-      const batch = this.#lookupBatch(mine, priority);
-      for (const key of mine.keys()) this.#inflight.set(key, batch.catch(() => {}));
-      try {
-        await batch;
-      } catch (error) {
-        console.warn(`[content] check failed: ${error?.message ?? error}`);
-      } finally {
-        for (const key of mine.keys()) this.#inflight.delete(key);
-      }
-    }
+    const own = [...mine].map(([key, song]) => {
+      const done = Promise.resolve()
+        .then(() => this.#checker.lookup(song, { priority }))
+        .then(
+          (verdict) => (VERDICTS.includes(verdict) ? this.#queueStore(key, verdict) : undefined),
+          (reason) => (reason instanceof CatalogueUnavailable ? undefined : reason?.message ?? String(reason)),
+        )
+        .finally(() => {
+          if (this.#inflight.get(key) === done) this.#inflight.delete(key);
+        });
+      this.#inflight.set(key, done);
+      return done;
+    });
+
+    const failures = new Set((await Promise.all(own)).filter((message) => typeof message === 'string'));
+    for (const message of failures) console.warn(`[content] lookup failed: ${message}`);
     await Promise.all(waiting);
   }
 
-  async #lookupBatch(songs, priority) {
-    const settled = await Promise.allSettled(
-      [...songs.values()].map((song) => this.#checker.lookup(song, { priority })),
-    );
-    const stored = [];
-    const failures = new Set();
-    [...songs.keys()].forEach((key, index) => {
-      const result = settled[index];
-      if (result.status === 'fulfilled' && VERDICTS.includes(result.value)) stored.push([key, result.value]);
-      else if (result.status === 'rejected' && !(result.reason instanceof CatalogueUnavailable)) {
-        failures.add(result.reason?.message ?? String(result.reason));
+  /** Store one verdict; resolves once it is stored. Verdicts that arrive together are written together. */
+  #queueStore(key, verdict) {
+    this.#pending.push([key, verdict]);
+    this.#storing ??= this.#drain();
+    return this.#storing;
+  }
+
+  async #drain() {
+    // Let lookups that finish in the same turn join this write.
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      while (this.#pending.length) {
+        await this.#store(this.#pending.splice(0));
       }
-    });
-    for (const message of failures) console.warn(`[content] lookup failed: ${message}`);
-    if (!stored.length) return;
+    } finally {
+      this.#storing = null; // in the same step as the empty check, so no verdict is left behind
+    }
+  }
+
+  async #store(stored) {
     const checkedAt = this.#now();
     const remember = () => { for (const [key, verdict] of stored) this.#memory.set(key, { verdict, checkedAt }); };
     if (this.#checker.persist === false) {

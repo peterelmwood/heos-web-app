@@ -49,6 +49,8 @@ export const KID_PLAY_WAIT_MS = 10_000;
 export const KID_CONTAINER_CAP = 500;
 export const KID_WALK_DEPTH = 3;
 export const KID_WALK_BROWSES = 50;
+/** Finding one song has no song cap, so it may page further: 100 pages of 100. */
+export const KID_FIND_BROWSES = 100;
 const PAGE = 100;
 const NOT_AVAILABLE = 'Not available on this profile';
 
@@ -58,9 +60,10 @@ const refusal = (message, details) => Object.assign(new Error(message), { status
 /**
  * Every song under a container, in album order: pages `browse` 100 at a time,
  * descends into child containers depth-first and stops at 500 songs. Each song
- * is stamped with the `cid` of the container it was found in.
+ * is stamped with the `cid` of the container it was found in. With `match`,
+ * only songs it accepts are collected (pair it with `cap: 1` to find one song).
  */
-export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CONTAINER_CAP, maxDepth = KID_WALK_DEPTH, maxBrowses = KID_WALK_BROWSES } = {}) {
+export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CONTAINER_CAP, maxDepth = KID_WALK_DEPTH, maxBrowses = KID_WALK_BROWSES, match } = {}) {
   const songs = [];
   const visited = new Set();
   let browses = 0;
@@ -83,7 +86,8 @@ export async function resolveContainerSongs(client, { sid, cid }, { cap = KID_CO
         if (item.container) {
           if (item.cid) await walk(item.sid ?? containerSid, item.cid, depth + 1);
         } else if (item.mid && (item.type === 'song' || item.type === undefined)) {
-          songs.push({ ...item, sid: item.sid ?? containerSid, cid: containerCid });
+          const song = { ...item, sid: item.sid ?? containerSid, cid: containerCid };
+          if (!match || match(song)) songs.push(song);
         }
       }
       // A short page only means "the end" when no total says otherwise.
@@ -107,10 +111,18 @@ export async function checkWithin(content, items, waitMs) {
 
 const allowedNow = (content, item) => content.kidStatus(item) === 'allowed';
 
-/** Find one song in its container, so a kid cannot name a different song than the one they play. */
+/**
+ * Find one song in its container, so a kid cannot name a different song than the
+ * one they play. The 500-song queueing cap does not apply: song 501 of a long
+ * playlist is still found.
+ */
 async function findSong(client, { sid, cid, mid }) {
-  const songs = await resolveContainerSongs(client, { sid, cid });
-  return songs.find((item) => String(item.mid) === String(mid));
+  const [song] = await resolveContainerSongs(client, { sid, cid }, {
+    cap: 1,
+    maxBrowses: KID_FIND_BROWSES,
+    match: (item) => String(item.mid) === String(mid),
+  });
+  return song;
 }
 
 /**

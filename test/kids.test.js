@@ -527,6 +527,14 @@ describe('playForKid (unit)', () => {
     assert.equal((await resolveContainerSongs(client, { sid: 1, cid: 'big' })).length, 500);
   });
 
+  test('a single song past the 500-song cap is still found and played', async () => {
+    const many = Array.from({ length: 600 }, (_, i) => song(`s${i}`));
+    const client = fakeClient({ big: many });
+    const result = await playForKid({ client, content: fakeContent({}), body: { pid: 1, sid: 1, cid: 'big', mid: 's550', action: 'PLAY_NOW' } });
+    assert.deepEqual(result, { ok: true, played: 'song' });
+    assert.deepEqual(client.added.map((entry) => entry.mid), ['s550']);
+  });
+
   test('a source that returns short pages is walked to its total, and a song on page 3 is found', async () => {
     const all = Array.from({ length: 120 }, (_, i) => song(`s${i}`));
     const starts = [];
