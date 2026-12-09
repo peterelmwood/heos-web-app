@@ -1,18 +1,32 @@
-/** Profiles: who is using the app. Adults see everything; kids see what is allowed. */
+/**
+ * Profiles: who is using the app. Adults see everything; kids see what is allowed.
+ * Emits `'change'` after every successful create, update or remove.
+ */
 
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 
 const KINDS = ['adult', 'kid'];
 const MAX_NAME = 40;
 
 const fail = (message, statusCode) => Object.assign(new Error(message), { statusCode });
 
-export class Profiles {
+export class Profiles extends EventEmitter {
   #file;
 
   /** @param {import('../store/json-file.js').JsonFile} file document shaped `{ profiles: Profile[] }` */
   constructor(file) {
+    super();
     this.#file = file;
+  }
+
+  /** A throwing listener must not turn a saved change into a failed request. */
+  #changed() {
+    try {
+      this.emit('change');
+    } catch (error) {
+      console.warn(`[profiles] change listener failed: ${error?.message ?? error}`);
+    }
   }
 
   load() {
@@ -39,6 +53,7 @@ export class Profiles {
       this.#checkUnique(all, clean, null);
       doc.profiles = [...all, profile];
     });
+    this.#changed();
     return profile;
   }
 
@@ -60,6 +75,7 @@ export class Profiles {
       doc.profiles = all.map((p) => (p === existing ? next : p));
       result = next;
     });
+    this.#changed();
     return result;
   }
 
@@ -69,6 +85,7 @@ export class Profiles {
       if (!all.some((p) => p && p.id === id)) throw fail('No such profile', 404);
       doc.profiles = all.filter((p) => p.id !== id);
     });
+    this.#changed();
   }
 
   #validName(name) {

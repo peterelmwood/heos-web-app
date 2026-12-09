@@ -63,6 +63,22 @@ describe('Profiles store', () => {
     });
   });
 
+  test('emits change after each successful create, update and remove, not after a failure', async () => {
+    await withStore(async (store) => {
+      let changes = 0;
+      store.on('change', () => { changes += 1; });
+      const { id } = await store.create({ name: 'Sam', kind: 'kid' });
+      assert.equal(changes, 1);
+      await store.update(id, { kind: 'adult' });
+      assert.equal(changes, 2);
+      await assert.rejects(store.create({ name: 'sam', kind: 'kid' }));
+      await assert.rejects(store.update('nope', { kind: 'kid' }));
+      assert.equal(changes, 2);
+      await store.remove(id);
+      assert.equal(changes, 3);
+    });
+  });
+
   test('a 40-character name is accepted', async () => {
     await withStore(async (store) => {
       assert.equal((await store.create({ name: 'x'.repeat(40), kind: 'kid' })).name.length, 40);

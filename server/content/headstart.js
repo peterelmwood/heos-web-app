@@ -4,6 +4,11 @@
  * media servers under Local Music, and asks the content service to check the
  * songs it finds at background priority. Already-rated songs cost nothing, so
  * a restart simply walks again and effectively resumes.
+ *
+ * Runs about a minute after start and then daily, but only while a kid
+ * profile exists: without one nothing is browsed and no title leaves the
+ * house. When the first kid profile appears (`kidsChanged()`), the next run is
+ * brought forward to the first delay instead of waiting for the daily timer.
  */
 
 const SOURCES = [1025, 1028, 1026]; // Playlists, HEOS Favorites, History
@@ -16,11 +21,17 @@ const MAX_PAGES = 100;
 export class HeadStart {
   #running = null;
   #timer = null;
+  #dueAt = 0;
+  #started = false;
   #stopped = false;
+  #hadKids = false;
 
-  constructor({ getClient, content, firstDelayMs = 60_000, everyMs = 86_400_000, setTimer, clearTimer }) {
+  /** @param {{hasKids?: () => boolean, now?: () => number}} options `hasKids` defaults to always true */
+  constructor({ getClient, content, hasKids = () => true, firstDelayMs = 60_000, everyMs = 86_400_000, setTimer, clearTimer, now = Date.now }) {
     this.getClient = getClient;
     this.content = content;
+    this.hasKids = hasKids;
+    this.now = now;
     this.firstDelayMs = firstDelayMs;
     this.everyMs = everyMs;
     this.setTimer = setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref());
@@ -28,7 +39,9 @@ export class HeadStart {
   }
 
   start() {
+    this.#started = true;
     this.#stopped = false;
+    this.#hadKids = Boolean(this.hasKids());
     this.#schedule(this.firstDelayMs);
   }
 
@@ -38,13 +51,29 @@ export class HeadStart {
     this.#timer = null;
   }
 
+  /**
+   * Call after profiles change. When the first kid profile appears, a run is
+   * due within `firstDelayMs` (a sooner timer is left alone).
+   */
+  kidsChanged() {
+    const hasKids = Boolean(this.hasKids());
+    const first = hasKids && !this.#hadKids;
+    this.#hadKids = hasKids;
+    if (!first || !this.#started || this.#stopped) return;
+    if (this.#timer !== null && this.#dueAt <= this.now() + this.firstDelayMs) return;
+    this.#schedule(this.firstDelayMs);
+  }
+
   #schedule(ms) {
     if (this.#stopped) return;
+    if (this.#timer !== null) this.clearTimer(this.#timer);
+    this.#dueAt = this.now() + ms;
     this.#timer = this.setTimer(async () => {
       this.#timer = null;
       if (this.#stopped) return;
       await this.runOnce();
-      this.#schedule(this.everyMs);
+      // kidsChanged() may already have scheduled the next run during this one.
+      if (this.#timer === null) this.#schedule(this.everyMs);
     }, ms);
   }
 
@@ -62,6 +91,7 @@ export class HeadStart {
   }
 
   async #run() {
+    if (!this.hasKids()) return { songs: 0 };
     const client = this.getClient();
     if (!client) return { songs: 0 };
     const state = { client, songs: 0, visited: new Set() };
@@ -87,7 +117,7 @@ export class HeadStart {
   }
 
   #done(state) {
-    return this.#stopped || state.songs >= MAX_SONGS || !this.getClient();
+    return this.#stopped || state.songs >= MAX_SONGS || !this.getClient() || !this.hasKids();
   }
 
   async #pages(state, sid, cid) {

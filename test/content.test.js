@@ -852,6 +852,95 @@ describe('HeadStart walk limits and scheduling', () => {
     assert.equal(t.list[1].ms, 777);
   });
 
+  describe('only when a kid profile exists', () => {
+    const tree = () => ({ '1025:': [song(1)], '1028:': [song(2)] });
+
+    test('no kid profile: the run browses nothing and checks nothing', async () => {
+      const client = fake(tree());
+      const content = stub();
+      const result = await make(client, content, { hasKids: () => false }).runOnce();
+      assert.deepEqual(result, { songs: 0 });
+      assert.deepEqual(client.calls, []);
+      assert.deepEqual(content.checked, []);
+    });
+
+    test('with a kid profile: a normal run', async () => {
+      const client = fake(tree());
+      const content = stub();
+      const result = await make(client, content, { hasKids: () => true }).runOnce();
+      assert.equal(result.songs, 2);
+      assert.ok(client.calls.includes('1025:'));
+      assert.deepEqual(content.checked.map((s) => s.mid).sort(), ['m1', 'm2']);
+    });
+
+    test('kid profiles removed mid-run stop the walk', async () => {
+      let kids = true;
+      const client = fake({ '1025:': [song(1)], '1028:': [song(2)], '1026:': [song(3)] });
+      const content = { checked: [], check: async (songs) => { content.checked.push(...songs); kids = false; } };
+      await make(client, content, { hasKids: () => kids }).runOnce();
+      assert.deepEqual(content.checked.map((s) => s.mid), ['m1']);
+      assert.ok(!client.calls.includes('1028:'));
+    });
+
+    test('the first kid profile brings the next run forward to the first delay', async () => {
+      let kids = false;
+      let clock = 0;
+      const t = timers();
+      const cleared = [];
+      const headStart = make(fake(tree()), stub(), {
+        hasKids: () => kids, now: () => clock, firstDelayMs: 60, everyMs: 1000,
+        setTimer: t.setTimer, clearTimer: (timer) => cleared.push(timer),
+      });
+      headStart.start();
+      clock = 60;
+      await t.list[0].fn(); // skipped: no kids
+      assert.equal(t.list.length, 2);
+      assert.equal(t.list[1].ms, 1000);
+
+      clock = 300;
+      kids = true;
+      headStart.kidsChanged();
+      assert.deepEqual(cleared, [t.list[1]]);
+      assert.equal(t.list.length, 3);
+      assert.equal(t.list[2].ms, 60);
+
+      // A second kid profile (or a rename) does not reschedule again.
+      headStart.kidsChanged();
+      assert.equal(t.list.length, 3);
+      await t.list[2].fn();
+      assert.equal(t.list.length, 4);
+      assert.equal(t.list[3].ms, 1000);
+    });
+
+    test('a first kid profile does not delay a run that is already due sooner', async () => {
+      let kids = false;
+      const t = timers();
+      const headStart = make(fake(tree()), stub(), {
+        hasKids: () => kids, now: () => 0, firstDelayMs: 60, everyMs: 1000, setTimer: t.setTimer, clearTimer: t.clearTimer,
+      });
+      headStart.start();
+      kids = true;
+      headStart.kidsChanged();
+      assert.equal(t.list.length, 1);
+    });
+
+    test('kidsChanged before start or after stop schedules nothing', async () => {
+      let kids = false;
+      const t = timers();
+      const headStart = make(fake(tree()), stub(), { hasKids: () => kids, setTimer: t.setTimer, clearTimer: t.clearTimer });
+      kids = true;
+      headStart.kidsChanged();
+      assert.equal(t.list.length, 0);
+      headStart.start();
+      headStart.stop();
+      kids = false;
+      headStart.kidsChanged();
+      kids = true;
+      headStart.kidsChanged();
+      assert.equal(t.list.length, 1);
+    });
+  });
+
   test('stop() during a run schedules nothing further', async () => {
     const t = timers();
     let release;

@@ -43,10 +43,13 @@ export const content = new ContentService({
   approvalsFile: file('kid-approvals.json', () => ({ approvals: {} })),
 });
 
+// Titles only go out for checking when someone actually has a kid profile.
 export const headStart = new HeadStart({
   getClient: () => (manager.client?.connected ? manager.client : null),
   content,
+  hasKids: () => profiles.list().some((p) => p.kind === 'kid'),
 });
+profiles.on('change', () => headStart.kidsChanged());
 
 /** Read every data file. Never rejects for a bad file: stores fall back to defaults. */
 export async function loadStores() {
