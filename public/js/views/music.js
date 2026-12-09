@@ -11,7 +11,8 @@ import { icon } from '../icons.js';
 import { chooseRoom, describeType, openItemActions, playItem } from '../actions.js';
 import { showSheet } from '../components/sheet.js';
 import { attempt } from '../components/toast.js';
-import { setTab, state, store, targetPlayer } from '../store.js';
+import { openProfilePicker } from '../profiles.js';
+import { currentProfile, setTab, state, store, targetPlayer } from '../store.js';
 
 const PAGE_SIZE = 100;
 const FAVORITES_SID = 1028;
@@ -32,6 +33,10 @@ export class MusicView {
     });
     store.on('players', () => this.applyNowPlaying());
     store.on('target', () => this.renderHeader());
+    store.on('profile', () => {
+      void this.loadSources();
+    });
+    store.on('profiles', () => this.renderHeader());
   }
 
   current() {
@@ -183,6 +188,12 @@ export class MusicView {
             icon('refresh'),
           )
         : null,
+      h(
+        'button.profilechip',
+        { type: 'button', title: 'Choose who is listening', onclick: () => openProfilePicker() },
+        icon('user'),
+        h('span', null, currentProfile()?.name ?? "Who's listening?"),
+      ),
       h(
         'button.roomchip',
         { type: 'button', title: 'Choose the room music plays in', onclick: () => chooseRoom() },

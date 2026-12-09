@@ -4,7 +4,8 @@ import { api } from './api.js';
 import { h } from './dom.js';
 import { showSheet } from './components/sheet.js';
 import { attempt, toast } from './components/toast.js';
-import { refreshPlayers, refreshSources, refreshStatus, state } from './store.js';
+import { openProfileManager } from './profiles.js';
+import { isKidProfile, refreshPlayers, refreshSources, refreshStatus, state } from './store.js';
 
 const MODE_LABEL = {
   device: 'Connected to a HEOS device',
@@ -37,6 +38,10 @@ export function openSystemSheet() {
     icon: 'link',
     onSelect: () => promptForHost(),
   });
+
+  if (!isKidProfile()) {
+    items.push({ label: 'Profiles', icon: 'group', onSelect: () => openProfileManager() });
+  }
 
   items.push('divider');
   items.push({

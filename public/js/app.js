@@ -12,8 +12,10 @@ import { MusicView } from './views/music.js';
 import { NowPlayingView } from './views/nowplaying.js';
 import { RoomsView } from './views/rooms.js';
 import {
+  loadProfiles,
   nowPlayingOf,
   refreshPlayers,
+  refreshQueue,
   refreshSources,
   refreshStatus,
   setTab,
@@ -50,6 +52,10 @@ class App {
     store.on('target', () => this.renderMini());
     store.on('progress', (detail) => this.updateMiniProgress(detail));
     store.on('status', () => this.renderGate());
+    store.on('profile', () => {
+      state.queue = { pid: null, items: [], total: 0 };
+      void refreshQueue().catch(() => {});
+    });
 
     this.renderTabs();
     this.syncTabs();
@@ -197,6 +203,8 @@ class App {
 
 async function boot() {
   const root = document.getElementById('app');
+  // First, so the profile header is right (or cleared) before any view requests data.
+  await loadProfiles();
   const app = new App(root);
 
   connectEvents();

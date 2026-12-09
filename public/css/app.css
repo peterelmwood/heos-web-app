@@ -169,8 +169,9 @@ img {
   height: 22px;
 }
 
-/* Chip that shows (and changes) which room playback targets. */
-.roomchip {
+/* Chips that show (and change) who is listening and which room playback targets. */
+.roomchip,
+.profilechip {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -184,13 +185,21 @@ img {
   flex: none;
 }
 
-.roomchip svg {
+.profilechip {
+  background: var(--bg-raised);
+  color: var(--text);
+  max-width: 34vw;
+}
+
+.roomchip svg,
+.profilechip svg {
   width: 16px;
   height: 16px;
   flex: none;
 }
 
-.roomchip span {
+.roomchip span,
+.profilechip span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -8,6 +8,7 @@
 import { api } from './api.js';
 
 const TARGET_KEY = 'heos.targetPid';
+const PROFILE_KEY = 'heos.profileId';
 
 class Emitter {
   constructor() {
@@ -45,6 +46,9 @@ export const state = {
   queue: { pid: null, items: [], total: 0 },
   /** pid → {position, duration} from `player_now_playing_progress`. */
   progress: new Map(),
+  profiles: [],
+  /** The active profile's id; null is the adult default. Sent as a header on every request. */
+  profileId: localStorage.getItem(PROFILE_KEY) || null,
   tab: 'music',
   /** The announcement in flight, or the last one, as the server reports it. */
   announcement: null,
@@ -62,6 +66,41 @@ export function groupOf(pid) {
 export function controlPid(pid) {
   const group = groupOf(pid);
   return group ? group.leader ?? group.players[0].pid : Number(pid);
+}
+
+api.setProfile(state.profileId);
+
+export const currentProfile = () => state.profiles.find((profile) => profile.id === state.profileId) ?? null;
+export const isKidProfile = () => currentProfile()?.kind === 'kid';
+
+/** Switch who is listening (null for none). Views reset and reload on `'profile'`. */
+export function setProfile(id) {
+  state.profileId = id || null;
+  if (state.profileId) localStorage.setItem(PROFILE_KEY, state.profileId);
+  else localStorage.removeItem(PROFILE_KEY);
+  api.setProfile(state.profileId);
+  store.emit('profile', currentProfile());
+}
+
+/**
+ * Fetch the profile list and drop a remembered profile that no longer exists.
+ * A failure leaves things as they were and never blocks the app; a remembered
+ * profile that cannot be verified is cleared so no request goes out under it.
+ */
+export async function loadProfiles() {
+  try {
+    const { profiles } = await api.profiles();
+    state.profiles = profiles;
+  } catch {
+    state.profiles = [];
+  }
+  if (state.profileId && !currentProfile()) {
+    state.profileId = null;
+    localStorage.removeItem(PROFILE_KEY);
+    api.setProfile(null);
+  }
+  store.emit('profiles', state.profiles);
+  return state.profiles;
 }
 
 export function setTab(tab) {
