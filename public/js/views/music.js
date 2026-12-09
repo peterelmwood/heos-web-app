@@ -164,7 +164,7 @@ export class MusicView {
       if (Array.isArray(level.results)) {
         if (!(level.resultsChecking > 0)) return;
         const { query, scid } = level;
-        const result = await api.search({ sid: level.sid, q: query, scid, count: 60 });
+        const result = await api.search({ sid: level.sid, q: query, scid, count: scid ? 60 : undefined });
         if (!apply() || level.query !== query || level.scid !== scid || !Array.isArray(level.results)) return;
         this.applyResults(level, result);
       } else {
@@ -200,8 +200,11 @@ export class MusicView {
   }
 
   applyResults(level, result) {
-    level.results = result.items;
-    level.resultsTotal = isKidProfile() ? result.items.length : result.total ?? result.items.length;
+    const kid = isKidProfile();
+    level.results = rankResults(result.items, level.query);
+    level.resultsTotal = kid ? result.items.length : result.total ?? result.items.length;
+    // Per-criteria counts are taken before the kid filter, so kids don't see them.
+    level.resultGroups = kid ? null : result.groups ?? null;
     level.resultsHidden = result.hidden ?? 0;
     level.resultsChecking = result.checking ?? 0;
   }
@@ -228,7 +231,8 @@ export class MusicView {
     this.render();
     const epoch = state.profileEpoch;
     try {
-      const result = await api.search({ sid: level.sid, q: query, scid, count: 60 });
+      // No scid searches every criteria at once ("All").
+      const result = await api.search({ sid: level.sid, q: query, scid, count: scid ? 60 : undefined });
       if (epoch !== state.profileEpoch) return;
       this.applyResults(level, result);
       level.error = null;
@@ -376,11 +380,25 @@ export class MusicView {
     }
 
     if (showingResults) {
-      nodes.push(h('div.section-title', null, `${level.resultsTotal ?? items.length} results for “${level.query}”`));
+      const breakdown = (level.resultGroups ?? [])
+        .filter((group) => !group.error && group.total)
+        .map((group) => `${group.name} ${group.total}`)
+        .join(' · ');
+      nodes.push(
+        h(
+          'div.section-title',
+          null,
+          `${level.resultsTotal ?? items.length} results for “${level.query}”`,
+          breakdown ? h('span.section-title__detail', null, breakdown) : null,
+        ),
+      );
     }
 
     const numbered = !showingResults && items.every((item) => item.type === 'song');
-    nodes.push(h('div.rows', null, items.map((item, index) => this.itemRow(item, level, numbered ? index + 1 : null))));
+    const query = showingResults ? level.query : null;
+    nodes.push(
+      h('div.rows', null, items.map((item, index) => this.itemRow(item, level, numbered ? index + 1 : null, query))),
+    );
 
     if (note) nodes.push(note);
     if (remaining > 0) nodes.push(this.loadMoreButton(level, remaining));
@@ -413,13 +431,17 @@ export class MusicView {
             'aria-label': 'Search for',
             onchange: () => run(),
           },
-          level.criteria.map((criteria) =>
-            h('option', { value: criteria.scid, selected: criteria.scid === level.scid }, criteria.name),
-          ),
+          [
+            h('option', { value: '', selected: level.scid === undefined }, 'All'),
+            ...level.criteria.map((criteria) =>
+              h('option', { value: criteria.scid, selected: criteria.scid === level.scid }, criteria.name),
+            ),
+          ],
         )
       : null;
 
-    const run = () => this.runSearch(level, input.value, select ? Number(select.value) : level.criteria[0]?.scid);
+    const run = () =>
+      this.runSearch(level, input.value, select ? (select.value ? Number(select.value) : undefined) : level.criteria[0]?.scid);
     const debounced = debounce(run, 350);
 
     input.addEventListener('input', debounced);
@@ -504,7 +526,8 @@ export class MusicView {
     );
   }
 
-  itemRow(item, level, index) {
+  /** @param {string|null} [query] set for search results: badge the type and highlight the match */
+  itemRow(item, level, index, query = null) {
     const isContainer = item.container;
     const isFavorite = level.sid === FAVORITES_SID;
     const context = {
@@ -524,17 +547,28 @@ export class MusicView {
       { role: 'button', tabindex: '0' },
       index ? h('span.row__index', null, index) : artwork(item.image, item.name, `row__art${item.type === 'artist' ? ' row__art--round' : ''}`, item.name),
       (() => {
-        const subtitle = subtitleFor(item, level);
+        let subtitle = subtitleFor(item, level);
+        let title = item.name;
+        if (query) {
+          title = highlight(item.name, query) ?? item.name;
+          const subMatch = subtitle ? highlight(subtitle, query) : null;
+          if (subMatch) subtitle = subMatch;
+          else if (title === item.name && item.matchedBy?.length) {
+            // The service matched on something it doesn't show (fuzzy or metadata).
+            subtitle = [subtitle, `Matched ${item.matchedBy.join(', ').toLowerCase()}`].filter(Boolean).join(' · ');
+          }
+        }
         return h(
           'div.row__body',
           null,
-          h('div.row__title', null, item.name),
+          h('div.row__title', null, title),
           subtitle ? h('div.row__sub', null, subtitle) : null,
         );
       })(),
       h(
         'span.row__meta',
         null,
+        query ? h('span.row__badge', null, describeType(item.type) || item.matchedBy?.[0] || 'Item') : null,
         !isKidProfile() && item.rating === 'explicit'
           ? h('span.row__badge.row__badge--explicit', { title: 'Explicit' }, 'E')
           : null,
@@ -647,6 +681,50 @@ function subtitleFor(item, level) {
   if (item.type === 'station') return item.artist || 'Station';
   if (item.type === 'album') return item.artist || 'Album';
   return describeType(item.type);
+}
+
+/** Lowercased letters and digits only, so "boogieman" matches "Boogie Man" and "Beyoncé" matches "beyonce". */
+function fold(text) {
+  return text.normalize('NFD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+}
+
+/**
+ * Where `query` occurs in `text`, ignoring case, spacing, punctuation and
+ * accents. Returns `[start, end)` offsets into the original text, or null.
+ */
+function findMatch(text, query) {
+  const needle = fold(query ?? '');
+  if (!text || !needle) return null;
+  let folded = '';
+  const offsets = [];
+  let offset = 0;
+  for (const char of text) {
+    const piece = fold(char);
+    for (let i = 0; i < piece.length; i += 1) offsets.push(offset);
+    folded += piece;
+    offset += char.length;
+  }
+  const at = folded.indexOf(needle);
+  if (at === -1) return null;
+  const last = offsets[at + needle.length - 1];
+  return [offsets[at], last + String.fromCodePoint(text.codePointAt(last)).length];
+}
+
+/** `text` with the matched span wrapped in <mark>, or null when it doesn't match. */
+function highlight(text, query) {
+  const match = findMatch(text, query);
+  if (!match) return null;
+  const [start, end] = match;
+  return [text.slice(0, start), h('mark.match', null, text.slice(start, end)), text.slice(end)];
+}
+
+/** Results whose title contains the query first; otherwise keep the service's order. */
+function rankResults(items, query) {
+  const hit = (item) => (findMatch(item.name, query) ? 0 : 1);
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => hit(a.item) - hit(b.item) || a.index - b.index)
+    .map(({ item }) => item);
 }
 
 function loading() {

@@ -224,9 +224,24 @@ img {
   color: var(--text-faint);
 }
 
+.section-title__detail {
+  display: block;
+  margin-top: 4px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+
 .rows {
   display: flex;
   flex-direction: column;
+}
+
+mark.match {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 3px;
+  padding: 0 1px;
 }
 
 .row {

@@ -23,10 +23,11 @@ const asInt = (value, fallback) => {
  * Parse a `:pid` route parameter, rejecting anything that is not a player id.
  * Without this a request like `/api/players/oops` reaches the device as a
  * command with no pid and comes back as the speaker's own opaque error.
+ * HEOS pids are signed 32-bit integers and are often negative.
  */
 const requirePid = (value) => {
   const pid = Number.parseInt(value, 10);
-  if (!Number.isInteger(pid) || pid <= 0) {
+  if (!Number.isInteger(pid) || pid === 0) {
     const error = new Error(`Invalid player id: ${value}`);
     error.statusCode = 400;
     throw error;
@@ -237,13 +238,12 @@ export function createApiRouter() {
       res.status(400).json({ error: 'sid and q are required' });
       return;
     }
-    const result = await manager.require().search({
-      sid,
-      query: q,
-      scid: scid || undefined,
-      start: asInt(req.query.start, 0),
-      count: asInt(req.query.count, 50),
-    });
+    const client = manager.require();
+    const start = asInt(req.query.start, 0);
+    // Without a criteria, search all of them (the UI's "All" option).
+    const result = scid
+      ? await client.search({ sid, query: q, scid, start, count: asInt(req.query.count, 50) })
+      : await client.searchAll({ sid, query: q, start, count: asInt(req.query.count, 25) });
     res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 

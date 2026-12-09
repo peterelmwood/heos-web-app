@@ -762,4 +762,41 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
       await page.close();
     }
   });
+
+  // ------------------------------------------------------------- search
+
+  test('search defaults to all criteria, badging each type and highlighting the match', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, errors } = await openApp();
+    try {
+      await page.locator('.tab[data-tab="music"]').click();
+      await page.getByText('Local Music', { exact: true }).click();
+      const select = page.locator('#screen-music .searchbar select');
+      await select.waitFor();
+      assert.equal(await select.inputValue(), '');
+      await page.locator('#screen-music .searchbar input').fill('night');
+
+      // The source root's folders are listed until the results replace them.
+      const rows = page.locator('#screen-music .rows .row');
+      await until(
+        async () => ((await page.locator('#screen-music .section-title').innerText().catch(() => '')).match(/results/i) ? true : null),
+        { message: 'search results to render' },
+      );
+
+      const badges = await page.locator('#screen-music .rows .row .row__badge').allInnerTexts();
+      assert.equal(badges.length, await rows.count());
+      assert.ok(badges.every(Boolean));
+      assert.ok(badges.some((badge) => /song/i.test(badge)));
+
+      const marks = await page.locator('#screen-music .rows mark.match').allInnerTexts();
+      assert.ok(marks.length > 0);
+      for (const mark of marks) assert.match(mark, /night/i);
+
+      const summary = await page.locator('#screen-music .section-title').innerText();
+      assert.match(summary, /Track \d+/);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
 });

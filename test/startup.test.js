@@ -47,8 +47,8 @@ test('bad input is rejected by the API rather than forwarded to the device', asy
     assert.equal(badPid.status, 400);
     assert.match((await badPid.json()).error, /Invalid player id/);
 
-    const negativePid = await get('/api/players/-5/queue');
-    assert.equal(negativePid.status, 400);
+    const zeroPid = await get('/api/players/0/queue');
+    assert.equal(zeroPid.status, 400);
 
     const missingSid = await get('/api/browse');
     assert.equal(missingSid.status, 400);
@@ -61,5 +61,11 @@ test('bad input is rejected by the API rather than forwarded to the device', asy
     const players = await (await get('/api/players')).json();
     const ok = await get(`/api/players/${players.players[0].pid}`);
     assert.equal(ok.status, 200);
+
+    // Real HEOS pids are often negative; they must reach the device.
+    const negative = players.players.find((player) => player.pid < 0);
+    assert.ok(negative, 'the mock should include a player with a negative pid');
+    assert.equal((await get(`/api/players/${negative.pid}`)).status, 200);
+    assert.equal((await get(`/api/players/${negative.pid}/queue`)).status, 200);
   });
 });

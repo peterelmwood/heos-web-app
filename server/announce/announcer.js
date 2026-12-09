@@ -135,7 +135,8 @@ export class Announcer extends EventEmitter {
 
   async #announce({ kind, text, pids, volume, resume = true, prepare }) {
     const wanted = [...new Set((Array.isArray(pids) ? pids : []).map(Number))];
-    if (!wanted.length || wanted.some((pid) => !Number.isInteger(pid) || pid <= 0)) {
+    // HEOS pids are signed 32-bit integers and are often negative.
+    if (!wanted.length || wanted.some((pid) => !Number.isInteger(pid) || pid === 0)) {
       throw fail('Choose at least one room to announce to', 400);
     }
     const level = volume === null || volume === undefined || volume === '' ? null : Number(volume);
