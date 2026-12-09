@@ -1,7 +1,10 @@
 /** Content filter: normalising and strict catalogue matching. */
 
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, test } from 'node:test';
 
 import {
   artistNames,
@@ -12,6 +15,8 @@ import {
   songOf,
   titleLabel,
 } from '../server/content/normalise.js';
+import { JsonFile } from '../server/store/json-file.js';
+import { ContentService } from '../server/content/service.js';
 import { RateLimiter } from '../server/content/limiter.js';
 import { CatalogueUnavailable, createApple, createDeezer } from '../server/content/catalogues.js';
 import {
@@ -336,5 +341,153 @@ describe('checkers', () => {
     assert.equal(await auto.lookup(song, {}), 'clean');
     sim = false;
     assert.equal(await auto.lookup(song, {}), 'explicit');
+  });
+});
+
+describe('ContentService', () => {
+  const song = (name, artist, album = '') => ({ type: 'song', name, artist, album });
+  const DAY = 24 * 60 * 60 * 1000;
+  let dir;
+  let clock;
+
+  const build = async (verdicts = {}, { failWith } = {}) => {
+    const calls = [];
+    const checker = {
+      async lookup(s) {
+        calls.push(s.title);
+        if (failWith) throw failWith;
+        return verdicts[s.title] ?? 'unknown';
+      },
+    };
+    const service = new ContentService({
+      checker,
+      cacheFile: new JsonFile(path.join(dir, 'cache.json'), () => ({ verdicts: {} })),
+      approvalsFile: new JsonFile(path.join(dir, 'approvals.json'), () => ({ approvals: {} })),
+      now: () => clock,
+    });
+    await service.load();
+    return { service, calls };
+  };
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'content-service-'));
+    clock = 1_000_000_000_000;
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  test('a title label beats the cache; a parent approval beats the label', async () => {
+    const item = song('Loud [Explicit]', 'Yuki');
+    const { service: s2 } = await build({ 'Loud [Explicit]': 'clean' });
+    // Seed a clean verdict for the labelled title straight into the cache.
+    await s2.cacheFile.update((d) => { d.verdicts[songKey(songOf(item))] = { verdict: 'clean', checkedAt: clock }; });
+    assert.equal(s2.rating(item), 'explicit');
+    assert.equal(s2.kidStatus(item), 'blocked');
+    await s2.approve(item);
+    assert.equal(s2.kidStatus(item), 'allowed');
+  });
+
+  test('approving an album allows its songs, even ones rated explicit', async () => {
+    const { service } = await build({ Afterparty: 'explicit' });
+    const track = song('Afterparty', 'Yuki & the Static', 'Loud Colours');
+    await service.check([track]);
+    assert.equal(service.kidStatus(track), 'blocked');
+    const album = { type: 'album', name: 'Loud Colours', artist: 'Yuki & the Static' };
+    const approved = await service.approve(album);
+    assert.equal(approved.kind, 'album');
+    assert.equal(approved.label, 'Loud Colours — Yuki & the Static');
+    assert.equal(service.kidStatus(track), 'allowed');
+    assert.equal(service.kidStatus(song('Afterparty', 'Someone Else', 'Loud Colours')), 'checking');
+  });
+
+  test('check stores verdicts, emits once per batch, and does not re-ask', async () => {
+    const { service, calls } = await build({ A: 'clean', B: 'explicit' });
+    const events = [];
+    service.on('verdicts', (e) => events.push(e));
+    const items = [song('A', 'X'), song('B', 'X')];
+    assert.equal(service.kidStatus(items[0]), 'checking');
+    await service.check(items, { priority: 'kid' });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].keys.length, 2);
+    assert.equal(service.kidStatus(items[0]), 'allowed');
+    assert.equal(service.kidStatus(items[1]), 'blocked');
+    await service.check(items);
+    assert.deepEqual(calls, ['A', 'B']);
+    assert.equal(events.length, 1);
+  });
+
+  test('queue items (no type) are treated as songs', async () => {
+    const { service } = await build({ Q: 'clean' });
+    const queued = { qid: 1, mid: '9', song: 'Q', album: '', artist: 'X' };
+    await service.check([queued]);
+    assert.equal(service.kidStatus(queued), 'allowed');
+  });
+
+  test('concurrent checks of the same song call the checker once', async () => {
+    const { service, calls } = await build({ A: 'clean' });
+    const events = [];
+    service.on('verdicts', (e) => events.push(e));
+    const item = song('A', 'X');
+    await Promise.all([service.check([item]), service.check([item])]);
+    assert.deepEqual(calls, ['A']);
+    assert.equal(events.length, 1);
+    assert.equal(service.rating(item), 'clean');
+  });
+
+  test('CatalogueUnavailable is not cached and the song stays checking', async () => {
+    const { service } = await build({}, { failWith: new CatalogueUnavailable('down') });
+    const events = [];
+    service.on('verdicts', (e) => events.push(e));
+    const item = song('A', 'X');
+    await service.check([item]);
+    assert.equal(service.rating(item), null);
+    assert.equal(service.kidStatus(item), 'checking');
+    assert.equal(events.length, 0);
+  });
+
+  test('an unknown verdict is retried after 30 days; clean is kept', async () => {
+    const { service } = await build({ A: 'unknown', B: 'clean' });
+    await service.check([song('A', 'X'), song('B', 'X')]);
+    assert.equal(service.rating(song('A', 'X')), 'unknown');
+    assert.equal(service.kidStatus(song('A', 'X')), 'blocked');
+    clock += 31 * DAY;
+    assert.equal(service.rating(song('A', 'X')), null);
+    assert.equal(service.kidStatus(song('A', 'X')), 'checking');
+    assert.equal(service.rating(song('B', 'X')), 'clean');
+  });
+
+  test('verdicts and approvals survive a reload', async () => {
+    const { service } = await build({ A: 'clean' });
+    await service.check([song('A', 'X')]);
+    await service.approve({ type: 'station', name: 'Radio One' });
+    const { service: again } = await build();
+    assert.equal(again.rating(song('A', 'X')), 'clean');
+    assert.equal(again.kidStatus({ type: 'station', name: 'Radio One' }), 'allowed');
+  });
+
+  test('stations need approval; inputs and plain containers are allowed', async () => {
+    const { service } = await build();
+    const station = { type: 'station', name: 'Radio One' };
+    assert.equal(service.kidStatus(station), 'blocked');
+    await service.approve(station);
+    assert.equal(service.kidStatus(station), 'allowed');
+    assert.equal(service.kidStatus({ type: 'media_input', name: 'AUX In', playableInput: true }), 'allowed');
+    assert.equal(service.kidStatus({ type: 'playlist', name: 'Mix' }), 'allowed');
+    assert.equal(service.kidStatus({ type: 'album', name: 'Fine Album', artist: 'X' }), 'allowed');
+    assert.equal(service.kidStatus({ type: 'album', name: 'Bad Album [Explicit]', artist: 'X' }), 'blocked');
+  });
+
+  test('approvals list, key and unapprove', async () => {
+    const { service } = await build();
+    const track = song('Afterparty', 'Yuki', 'Loud');
+    const { key, label, kind } = await service.approve(track);
+    assert.equal(key, service.approvalKeyFor(track));
+    assert.equal(kind, 'song');
+    assert.equal(label, 'Afterparty — Yuki');
+    assert.deepEqual(service.listApprovals().map((a) => a.key), [key]);
+    assert.equal(await service.unapprove(key), true);
+    assert.equal(await service.unapprove(key), false);
+    assert.equal(service.isApproved(track), false);
   });
 });
