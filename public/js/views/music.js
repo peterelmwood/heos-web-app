@@ -51,14 +51,18 @@ export class MusicView {
   async loadSources() {
     this.stack = [{ kind: 'sources', title: 'Music', loading: true }];
     this.render();
+    const epoch = state.profileEpoch;
+    const level = this.current();
     try {
       const { sources } = await api.sources();
+      if (epoch !== state.profileEpoch) return;
       state.sources = sources;
       store.emit('sources', sources);
     } catch (err) {
-      this.current().error = err.message;
+      if (epoch !== state.profileEpoch) return;
+      level.error = err.message;
     }
-    this.current().loading = false;
+    level.loading = false;
     this.render();
   }
 
@@ -109,15 +113,18 @@ export class MusicView {
     level.loading = true;
     if (!append) level.items = [];
     this.render();
+    const epoch = state.profileEpoch;
     try {
       const start = append ? level.items.length : 0;
       const result = await api.browse({ sid: level.sid, cid: level.cid, start, count: PAGE_SIZE });
+      if (epoch !== state.profileEpoch) return;
       level.items = append ? [...level.items, ...result.items] : result.items;
       level.total = result.total ?? level.items.length;
       level.options = result.options ?? [];
       level.error = null;
       if (level.searchable && level.criteria === undefined) void this.loadCriteria(level);
     } catch (err) {
+      if (epoch !== state.profileEpoch) return;
       level.error = err.message;
     }
     level.loading = false;
@@ -144,12 +151,15 @@ export class MusicView {
     }
     level.searching = true;
     this.render();
+    const epoch = state.profileEpoch;
     try {
       const result = await api.search({ sid: level.sid, q: query, scid, count: 60 });
+      if (epoch !== state.profileEpoch) return;
       level.results = result.items;
       level.resultsTotal = result.total ?? result.items.length;
       level.error = null;
     } catch (err) {
+      if (epoch !== state.profileEpoch) return;
       level.results = [];
       level.error = err.message;
     }

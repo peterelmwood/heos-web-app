@@ -49,6 +49,8 @@ export const state = {
   profiles: [],
   /** The active profile's id; null is the adult default. Sent as a header on every request. */
   profileId: localStorage.getItem(PROFILE_KEY) || null,
+  /** Bumped on every profile switch; a response fetched under an older epoch is discarded. */
+  profileEpoch: 0,
   tab: 'music',
   /** The announcement in flight, or the last one, as the server reports it. */
   announcement: null,
@@ -76,6 +78,7 @@ export const isKidProfile = () => currentProfile()?.kind === 'kid';
 /** Switch who is listening (null for none). Views reset and reload on `'profile'`. */
 export function setProfile(id) {
   state.profileId = id || null;
+  state.profileEpoch += 1;
   if (state.profileId) localStorage.setItem(PROFILE_KEY, state.profileId);
   else localStorage.removeItem(PROFILE_KEY);
   api.setProfile(state.profileId);
@@ -88,13 +91,21 @@ export function setProfile(id) {
  * profile that cannot be verified is cleared so no request goes out under it.
  */
 export async function loadProfiles() {
+  let fetched = false;
   try {
     const { profiles } = await api.profiles();
     state.profiles = profiles;
+    fetched = true;
   } catch {
-    state.profiles = [];
+    /* keep the previous list and the current id: a blip must not drop kid mode */
   }
-  if (state.profileId && !currentProfile()) {
+  if (fetched && state.profileId && !currentProfile()) {
+    state.profileId = null;
+    localStorage.removeItem(PROFILE_KEY);
+    api.setProfile(null);
+  }
+  if (!fetched && !state.profiles.length && state.profileId) {
+    // Boot with nothing to verify the remembered id against: carry on as an adult.
     state.profileId = null;
     localStorage.removeItem(PROFILE_KEY);
     api.setProfile(null);
@@ -163,7 +174,9 @@ export async function refreshPlayers() {
 }
 
 export async function refreshSources(refresh = false) {
+  const epoch = state.profileEpoch;
   const { sources } = await api.sources(refresh);
+  if (epoch !== state.profileEpoch) return state.sources;
   state.sources = sources;
   store.emit('sources', sources);
   return sources;
@@ -171,7 +184,9 @@ export async function refreshSources(refresh = false) {
 
 export async function refreshQueue(pid = state.targetPid) {
   if (!pid) return state.queue;
+  const epoch = state.profileEpoch;
   const queue = await api.queue(pid, { count: 300 });
+  if (epoch !== state.profileEpoch) return state.queue;
   state.queue = { pid: Number(pid), items: queue.items, total: queue.total ?? queue.items.length };
   store.emit('queue', state.queue);
   return state.queue;
