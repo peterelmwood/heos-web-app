@@ -7,6 +7,8 @@
  * Persisted documents (plain objects keyed by key):
  *   cacheFile:     { verdicts: { [songKey]: { verdict: 'clean'|'explicit'|'unknown', checkedAt: ms } } }
  *   approvalsFile: { approvals: { [approvalKey]: { label: string, kind: 'song'|'album'|'station', approvedAt: ms } } }
+ *   approvalKey:   `song:<songKey>|<label>`, `album:<artist>|<album>|<label>` or `station:<name>`,
+ *                  where <label> is the edition label ('clean', 'explicit' or '').
  *
  * Emits `'verdicts'` with `{ keys }` after a `check()` stores new verdicts.
  */
@@ -25,8 +27,14 @@ const isInput = (item) => Boolean(item?.playableInput) || item?.type === 'media_
 // Browse songs say `song`; queue items carry no type at all.
 const isSong = (item) => item?.type === 'song' || item?.type === undefined;
 
-/** Album key shares the artist normalisation used by `songKey`. */
-const albumKey = (artist, album) => `album:${artistNames(artist)[0] ?? ''}|${normAlbum(album)}`;
+/**
+ * Approval keys share the artist and title normalisation used by `songKey`,
+ * plus the edition label (`[Clean]`/`[Explicit]`), which normalising strips:
+ * approving the clean edition must not approve the explicit one.
+ */
+const labelOf = (text) => titleLabel(text) ?? '';
+const albumKey = (artist, album) => `album:${artistNames(artist)[0] ?? ''}|${normAlbum(album)}|${labelOf(album)}`;
+const songApprovalKey = (song) => `song:${songKey(song)}|${labelOf(song.title)}`;
 
 export class ContentService extends EventEmitter {
   #checker;
@@ -72,7 +80,7 @@ export class ContentService extends EventEmitter {
   approvalKeyFor(item) {
     if (isAlbum(item)) return albumKey(item.artist, item.name);
     if (isStation(item)) return `station:${normTitle(item.name)}`;
-    return `song:${songKey(songOf(item))}`;
+    return songApprovalKey(songOf(item));
   }
 
   /** True only when `key` itself is approved (not inherited from an album). */

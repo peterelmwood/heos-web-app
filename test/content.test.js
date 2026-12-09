@@ -539,6 +539,37 @@ describe('ContentService', () => {
     assert.equal(service.hasApproval('toString'), false);
   });
 
+  describe('approvals keep the edition label', () => {
+    const encore = (label) => ({ type: 'album', name: `Encore${label}`, artist: 'Eminem' });
+
+    test('approving the clean album does not approve the explicit album', async () => {
+      const { service } = await build();
+      await service.approve(encore(' [Clean]'));
+      assert.equal(service.kidStatus(encore(' [Explicit]')), 'blocked');
+    });
+
+    test('approving the clean album does not approve an explicit song on the explicit album', async () => {
+      const { service } = await build();
+      await service.approve(encore(' [Clean]'));
+      assert.equal(service.kidStatus(song('Puke [Explicit]', 'Eminem', 'Encore [Explicit]')), 'blocked');
+    });
+
+    test('approving the clean song does not approve the explicit song', async () => {
+      const { service } = await build();
+      await service.approve(song('Lose Yourself [Clean]', 'Eminem', '8 Mile'));
+      assert.equal(service.kidStatus(song('Lose Yourself [Explicit]', 'Eminem', '8 Mile')), 'blocked');
+    });
+
+    test('approving an unlabelled album still approves its unlabelled songs', async () => {
+      const { service } = await build({ Mockingbird: 'explicit' });
+      const track = song('Mockingbird', 'Eminem', 'Encore');
+      await service.check([track]);
+      assert.equal(service.kidStatus(track), 'blocked');
+      await service.approve(encore(''));
+      assert.equal(service.kidStatus(track), 'allowed');
+    });
+  });
+
   test('unapprove ignores inherited keys', async () => {
     const { service } = await build();
     assert.equal(await service.unapprove('constructor'), false);
