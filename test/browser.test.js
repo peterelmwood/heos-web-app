@@ -669,4 +669,63 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
       await page.close();
     }
   });
+
+  test('kid profile hides explicit songs and album Play skips them', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const created = await postJson('/api/profiles', { name: `Kid ${Date.now()}`, kind: 'kid' });
+    assert.equal(created.status, 201);
+    const { profile } = await created.json();
+    const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+    });
+    try {
+      await page.addInitScript((id) => localStorage.setItem('heos.profileId', id), profile.id);
+      await page.goto(BASE, { waitUntil: 'networkidle' });
+      await page.locator('.tabbar').waitFor();
+      await page.locator('.tab[data-tab="music"]').click();
+      await page.locator('button.profilechip', { hasText: profile.name }).waitFor();
+
+      // Kids get no escape hatch on the sources level.
+      await page.locator('#screen-music .rows .row').first().waitFor();
+      assert.equal(await page.getByText('Play a stream URL').count(), 0);
+
+      await openLevel(page, 'Local Music');
+      await openLevel(page, 'Albums');
+      await openLevel(page, 'Loud Colours');
+      await until(async () => (await page.locator('#screen-music .rows .row').count()) === 4, {
+        message: 'four kid-safe tracks to be listed',
+      });
+      await until(async () => /3 hidden/.test(await page.locator('#screen-music .listnote').first().innerText()), {
+        message: 'the "3 hidden" note',
+      });
+      assert.equal(await page.getByText('Afterparty').count(), 0);
+
+      await page.locator('.hero__actions .btn--primary').click();
+      await page.locator('.toast', { hasText: 'Queued 4 of 7' }).waitFor();
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await fetch(`${BASE}/api/profiles/${profile.id}`, { method: 'DELETE' });
+    }
+  });
+
+  test('a deleted profile is forgotten by the browser', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+    try {
+      await page.addInitScript((id) => localStorage.setItem('heos.profileId', id), crypto.randomUUID());
+      await page.goto(BASE, { waitUntil: 'networkidle' });
+      await page.locator('.tabbar').waitFor();
+      await page.locator('.tab[data-tab="music"]').click();
+      await page.locator('button.profilechip', { hasText: "Who's listening?" }).waitFor();
+      await until(async () => (await page.evaluate(() => localStorage.getItem('heos.profileId'))) === null, {
+        message: 'the unknown profile id to be cleared',
+      });
+    } finally {
+      await page.close();
+    }
+  });
 });
