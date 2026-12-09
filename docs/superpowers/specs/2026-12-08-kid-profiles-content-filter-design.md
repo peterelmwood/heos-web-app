@@ -91,8 +91,9 @@ everyday case — the family's own music — instant.
 - Each **browser remembers its last pick** (`localStorage`), so a kid's tablet stays on the kid's
   profile.
 - A **Profiles** section in the existing settings sheet (Rooms tab → ⓘ) adds, renames and removes
-  profiles and marks each **Adult** or **Kid**. Anyone can edit it — consistent with "accidents, not
-  determined kids".
+  profiles and marks each **Adult** or **Kid**. Changes are adults-only: while a kid profile is
+  active, the server refuses them (T6 ruling). Anyone can still pick an adult profile — consistent with
+  "accidents, not determined kids".
 - Profiles are **stored on the server**, so every device sees the same list.
 
 ### What a kid sees
@@ -143,7 +144,8 @@ Every song gets one of four verdicts: **clean**, **explicit**, **unknown** (Appl
     each behind its own **rate limiter** kept under that service's limit and backing off on errors,
     with **kid-facing lookups ahead of the background sweep**. *(My call: Deezer's allowance makes kid
     search take seconds instead of minutes; Apple stays as a second opinion.)*
-  - looks up **a whole album in one call** where it can;
+  - looks up **a whole album in one call** where it can; *(not built: songs are looked up one at a
+    time.)*
   - pushes a WebSocket message when verdicts arrive, so open screens refill (`server/ws/hub.js`).
 - **The source's own label wins.** Amazon Music, the family's streaming service, puts **"[Explicit]"**
   (and occasionally "[Clean]") in track titles. A song carrying such a label gets that verdict straight
@@ -168,6 +170,9 @@ Every song gets one of four verdicts: **clean**, **explicit**, **unknown** (Appl
   newly listed songs get a chance.
 - **The head start** walks local media servers, HEOS playlists and favourites while no kid lookups are
   waiting, resumes where it left off after a restart, and runs again periodically to catch new music.
+  *(Final review, M2: it runs only when a kid profile exists, so no title leaves the house for a
+  family without one. When the first kid profile is created, the next run is brought forward to about
+  a minute later; after that it is daily.)*
 - **Pluggable checker:** `online` (Deezer, then Apple) for real hardware; `mock` for the simulator, demo and tests, reading
   explicit flags added to `server/heos/mock/catalog.js`; `none` meaning everything is unknown (kids see
   only what parents approved). Chosen by environment variable, defaulting to `mock` with the simulator and
