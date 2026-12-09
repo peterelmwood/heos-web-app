@@ -20,6 +20,8 @@ export class RateLimiter {
    * @param {(fn: () => void, ms: number) => any} [options.setTimer]  Timer (injectable for tests).
    */
   constructor({ limit, intervalMs, now = Date.now, setTimer = defaultSetTimer }) {
+    if (!Number.isInteger(limit) || limit < 1) throw new RangeError('limit must be a positive integer');
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) throw new RangeError('intervalMs must be a positive finite number');
     this.limit = limit;
     this.intervalMs = intervalMs;
     this.now = now;

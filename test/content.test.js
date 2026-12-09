@@ -169,13 +169,47 @@ describe('limiter', () => {
     assert.equal(limiter.pending, 0);
   });
 
-  test('a rejected task rejects its own promise only', async () => {
-    const { clock, limiter, started, add } = setup(5, 1000);
-    const bad = limiter.schedule(async () => { throw new Error('boom'); }, { priority: 'kid' });
-    const good = add('ok', 'background');
-    await assert.rejects(bad, /boom/);
-    assert.equal(await good, 'ok');
-    await clock.advance(0);
-    assert.deepEqual(started, ['ok']);
+  test('window slides: a slot frees one interval after its own start', async () => {
+    const { clock, started, add } = setup(2, 1000);
+    add('A', 'background');
+    await clock.advance(600);
+    add('B', 'background');
+    add('C', 'background');
+    assert.deepEqual(started, ['A', 'B']);
+    await clock.advance(399);
+    assert.deepEqual(started, ['A', 'B']);
+    await clock.advance(1);
+    assert.deepEqual(started, ['A', 'B', 'C']);
+    add('D', 'background');
+    await clock.advance(599);
+    assert.deepEqual(started, ['A', 'B', 'C']);
+    await clock.advance(1);
+    assert.deepEqual(started, ['A', 'B', 'C', 'D']);
+  });
+
+  for (const [label, make] of [
+    ['rejects', () => async () => { throw new Error('boom'); }],
+    ['throws synchronously', () => () => { throw new Error('boom'); }],
+  ]) {
+    test(`a task that ${label} rejects its own promise only and still uses its slot`, async () => {
+      const { clock, limiter, started, add } = setup(1, 1000);
+      const bad = limiter.schedule(make(), { priority: 'kid' });
+      const next = add('next', 'background');
+      await assert.rejects(bad, /boom/);
+      await clock.advance(999);
+      assert.equal(started.length, 0);
+      assert.equal(limiter.pending, 1);
+      await clock.advance(1);
+      assert.deepEqual(started, ['next']);
+      assert.equal(await next, 'next');
+    });
+  }
+
+  test('constructor rejects invalid limit and intervalMs', () => {
+    assert.throws(() => new RateLimiter({ limit: 0, intervalMs: 1000 }), RangeError);
+    assert.throws(() => new RateLimiter({ limit: 1.5, intervalMs: 1000 }), RangeError);
+    assert.throws(() => new RateLimiter({ limit: 1, intervalMs: Number.NaN }), RangeError);
+    assert.throws(() => new RateLimiter({ limit: 1, intervalMs: 0 }), RangeError);
+    assert.throws(() => new RateLimiter({ limit: 1, intervalMs: Infinity }), RangeError);
   });
 });
