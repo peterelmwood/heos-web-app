@@ -460,6 +460,26 @@ describe('ContentService', () => {
     assert.equal(service.rating(song('B', 'X')), 'clean');
   });
 
+  test('none-checker verdicts are kept in memory only, never in the cache file', async () => {
+    const files = () => ({
+      cacheFile: new JsonFile(path.join(dir, 'cache.json'), () => ({ verdicts: {} })),
+      approvalsFile: new JsonFile(path.join(dir, 'approvals.json'), () => ({ approvals: {} })),
+    });
+    const service = new ContentService({ checker: createNoneChecker(), ...files(), now: () => clock });
+    await service.load();
+    const item = song('A', 'X');
+    await service.check([item]);
+    assert.equal(service.rating(item), 'unknown');
+    assert.equal(service.kidStatus(item), 'blocked');
+    assert.deepEqual(service.cacheFile.value.verdicts, {});
+
+    // After a restart (say, with HEOS_CONTENT_CHECK switched back on) the song is looked up again.
+    const { service: again } = await build({ A: 'clean' });
+    assert.equal(again.rating(item), null);
+    await again.check([item]);
+    assert.equal(again.kidStatus(item), 'allowed');
+  });
+
   test('verdicts and approvals survive a reload', async () => {
     const { service } = await build({ A: 'clean' });
     await service.check([song('A', 'X')]);

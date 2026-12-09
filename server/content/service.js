@@ -40,7 +40,7 @@ export class ContentService extends EventEmitter {
   #checker;
   #now;
   #inflight = new Map();
-  #memory = new Map(); // verdicts whose cache write failed
+  #memory = new Map(); // verdicts not written to disk: the write failed, or the checker says not to persist
 
   constructor({ checker, cacheFile, approvalsFile, now = Date.now }) {
     super();
@@ -161,14 +161,19 @@ export class ContentService extends EventEmitter {
     for (const message of failures) console.warn(`[content] lookup failed: ${message}`);
     if (!stored.length) return;
     const checkedAt = this.#now();
-    try {
-      await this.cacheFile.update((doc) => {
-        doc.verdicts ??= {};
-        for (const [key, verdict] of stored) doc.verdicts[key] = { verdict, checkedAt };
-      });
-    } catch (error) {
-      console.warn(`[content] cannot save verdict cache: ${error?.message ?? error}`);
-      for (const [key, verdict] of stored) this.#memory.set(key, { verdict, checkedAt });
+    const remember = () => { for (const [key, verdict] of stored) this.#memory.set(key, { verdict, checkedAt }); };
+    if (this.#checker.persist === false) {
+      remember(); // e.g. the none checker: not a real verdict, so never written to disk
+    } else {
+      try {
+        await this.cacheFile.update((doc) => {
+          doc.verdicts ??= {};
+          for (const [key, verdict] of stored) doc.verdicts[key] = { verdict, checkedAt };
+        });
+      } catch (error) {
+        console.warn(`[content] cannot save verdict cache: ${error?.message ?? error}`);
+        remember();
+      }
     }
     try {
       this.emit('verdicts', { keys: stored.map(([key]) => key) });

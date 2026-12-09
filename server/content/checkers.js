@@ -38,8 +38,13 @@ export function createMockChecker() {
   };
 }
 
+/**
+ * Sends nothing. Its 'unknown' is not a real verdict, so `persist: false`
+ * tells the content service to keep it in memory only: switching the check
+ * back on later must not find 30 days of cached 'unknown's.
+ */
 export function createNoneChecker() {
-  return { async lookup() { return 'unknown'; } };
+  return { persist: false, async lookup() { return 'unknown'; } };
 }
 
 export function createAutoChecker({ online, mock, isSimulator }) {
