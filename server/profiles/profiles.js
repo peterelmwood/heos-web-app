@@ -29,39 +29,45 @@ export class Profiles {
     return typeof id === 'string' ? this.list().find((p) => p.id === id) ?? null : null;
   }
 
+  /** Validation, uniqueness and merge all run on the draft, inside the file's write queue. */
   async create({ name, kind } = {}) {
     const clean = this.#validName(name);
     this.#checkKind(kind);
-    this.#checkUnique(clean, null);
     const profile = { id: crypto.randomUUID(), name: clean, kind };
     await this.#file.update((doc) => {
-      doc.profiles = [...(Array.isArray(doc.profiles) ? doc.profiles : []), profile];
+      const all = Array.isArray(doc.profiles) ? doc.profiles : [];
+      this.#checkUnique(all, clean, null);
+      doc.profiles = [...all, profile];
     });
     return profile;
   }
 
   async update(id, { name, kind } = {}) {
-    const existing = this.get(id);
-    if (!existing) throw fail('No such profile', 404);
-    const next = { ...existing };
-    if (name !== undefined) {
-      next.name = this.#validName(name);
-      this.#checkUnique(next.name, id);
-    }
-    if (kind !== undefined) {
-      this.#checkKind(kind);
-      next.kind = kind;
-    }
+    let result;
     await this.#file.update((doc) => {
-      doc.profiles = this.list().map((p) => (p.id === id ? next : p));
+      const all = Array.isArray(doc.profiles) ? doc.profiles : [];
+      const existing = all.find((p) => p && p.id === id);
+      if (!existing) throw fail('No such profile', 404);
+      const next = { ...existing };
+      if (name !== undefined) {
+        next.name = this.#validName(name);
+        this.#checkUnique(all, next.name, id);
+      }
+      if (kind !== undefined) {
+        this.#checkKind(kind);
+        next.kind = kind;
+      }
+      doc.profiles = all.map((p) => (p === existing ? next : p));
+      result = next;
     });
-    return next;
+    return result;
   }
 
   async remove(id) {
-    if (!this.get(id)) throw fail('No such profile', 404);
     await this.#file.update((doc) => {
-      doc.profiles = this.list().filter((p) => p.id !== id);
+      const all = Array.isArray(doc.profiles) ? doc.profiles : [];
+      if (!all.some((p) => p && p.id === id)) throw fail('No such profile', 404);
+      doc.profiles = all.filter((p) => p.id !== id);
     });
   }
 
@@ -76,9 +82,9 @@ export class Profiles {
     if (!KINDS.includes(kind)) throw fail('kind must be "adult" or "kid"', 400);
   }
 
-  #checkUnique(name, exceptId) {
+  #checkUnique(all, name, exceptId) {
     const lower = name.toLowerCase();
-    if (this.list().some((p) => p.id !== exceptId && p.name.toLowerCase() === lower)) {
+    if (all.some((p) => p.id !== exceptId && p.name.toLowerCase() === lower)) {
       throw fail('A profile with that name already exists', 400);
     }
   }

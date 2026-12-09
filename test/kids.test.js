@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 
+import { Profiles } from '../server/profiles/profiles.js';
+import { JsonFile } from '../server/store/json-file.js';
 import { until, withServer } from './helpers.js';
 
 // Ports 3431-3439 are reserved for this file. Task 6 uses 3431-3433.
@@ -30,6 +32,42 @@ async function loudColoursCid(call) {
   assert.ok(album, 'Loud Colours exists in the mock catalogue');
   return album.cid;
 }
+
+describe('Profiles store', () => {
+  const withStore = async (body) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'heos-profiles-'));
+    try {
+      const store = new Profiles(new JsonFile(path.join(dir, 'profiles.json'), () => ({ profiles: [] })));
+      await store.load();
+      await body(store);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+
+  test('concurrent creates with the same name: one wins, one gets 400', async () => {
+    await withStore(async (store) => {
+      const results = await Promise.allSettled([store.create({ name: 'Sam', kind: 'kid' }), store.create({ name: 'sam', kind: 'kid' })]);
+      assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+      assert.equal(results.find((r) => r.status === 'rejected').reason.statusCode, 400);
+      assert.equal(store.list().length, 1);
+    });
+  });
+
+  test('concurrent updates to different fields both survive', async () => {
+    await withStore(async (store) => {
+      const { id } = await store.create({ name: 'Sam', kind: 'kid' });
+      await Promise.all([store.update(id, { name: 'Samuel' }), store.update(id, { kind: 'adult' })]);
+      assert.deepEqual(store.get(id), { id, name: 'Samuel', kind: 'adult' });
+    });
+  });
+
+  test('a 40-character name is accepted', async () => {
+    await withStore(async (store) => {
+      assert.equal((await store.create({ name: 'x'.repeat(40), kind: 'kid' })).name.length, 40);
+    });
+  });
+});
 
 describe('profiles and approvals API', () => {
   // One server for the whole block; the tests below build on a clean data dir but use their own profiles.
@@ -80,6 +118,31 @@ describe('profiles and approvals API', () => {
       assert.deepEqual((await call('DELETE', `/profiles/${profile.id}`)).body, { ok: true });
       assert.equal((await call('GET', '/profiles')).body.profiles.length, 1);
     }
+  });
+
+  test('kids cannot change profiles', async () => {
+    const call = api(shared);
+    const kidProfile = (await call('POST', '/profiles', { name: 'Locked Kid', kind: 'kid' })).body.profile;
+    const adult = (await call('POST', '/profiles', { name: 'Locked Adult', kind: 'adult' })).body.profile;
+    const kid = api(shared, { 'X-Heos-Profile': kidProfile.id });
+    assert.equal((await kid('PATCH', `/profiles/${kidProfile.id}`, { kind: 'adult' })).status, 403);
+    assert.equal((await kid('DELETE', `/profiles/${adult.id}`)).status, 403);
+    assert.equal((await kid('POST', '/profiles', { name: 'Sneaky', kind: 'adult' })).status, 403);
+    assert.equal((await kid('GET', '/profiles')).status, 200);
+    const profiles = (await call('GET', '/profiles')).body.profiles;
+    assert.equal(profiles.find((p) => p.id === kidProfile.id).kind, 'kid');
+    assert.ok(profiles.some((p) => p.id === adult.id));
+    assert.ok(!profiles.some((p) => p.name === 'Sneaky'));
+  });
+
+  test('approval keys containing : and | can be deleted', async () => {
+    const call = api(shared);
+    const added = await call('POST', '/kid-approvals', { item: { type: 'album', name: 'Loud Colours', artist: 'Yuki & the Static' } });
+    assert.equal(added.status, 200);
+    const { key } = added.body.approval;
+    assert.ok(key.includes(':') && key.includes('|'));
+    assert.deepEqual((await call('DELETE', `/kid-approvals/${encodeURIComponent(key)}`)).body, { ok: true });
+    assert.ok(!(await call('GET', '/kid-approvals')).body.approvals.some((a) => a.key === key));
   });
 
   test('a request carrying a deleted profile id is served as an adult', async () => {

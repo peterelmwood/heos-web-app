@@ -4,8 +4,6 @@ import { Router } from 'express';
 
 import { content, profiles } from '../content/index.js';
 
-const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
-
 /** The profile named by `X-Heos-Profile`, looked up server-side; unknown or missing is `null` (an adult). */
 export function profileOf(req) {
   const id = req.get('x-heos-profile');
@@ -13,15 +11,6 @@ export function profileOf(req) {
 }
 
 export const isKid = (req) => profileOf(req)?.kind === 'kid';
-
-const sendError = (res, err) => {
-  const status = err instanceof TypeError ? 400 : err.statusCode;
-  if (status === 400 || status === 404) {
-    res.status(status).json({ error: err.message });
-    return true;
-  }
-  return false;
-};
 
 const notForKids = (req, res, next) => {
   if (isKid(req)) {
@@ -31,10 +20,14 @@ const notForKids = (req, res, next) => {
   next();
 };
 
-/** Wrap a handler so validation errors answer `{ error }` and the rest reach the error middleware. */
+/** Wrap an async handler so rejections reach the error middleware; 400/404 errors carry their status. */
 const guarded = (handler) => (req, res, next) =>
   Promise.resolve(handler(req, res, next)).catch((err) => {
-    if (!sendError(res, err)) next(err);
+    if (err.statusCode === 400 || err.statusCode === 404) {
+      res.status(err.statusCode).json({ error: err.message });
+    } else {
+      next(err);
+    }
   });
 
 export function createProfilesRouter() {
@@ -42,17 +35,17 @@ export function createProfilesRouter() {
 
   router.get('/profiles', (req, res) => res.json({ profiles: profiles.list() }));
 
-  router.post('/profiles', guarded(async (req, res) => {
+  router.post('/profiles', notForKids, guarded(async (req, res) => {
     const { name, kind } = req.body ?? {};
     res.status(201).json({ profile: await profiles.create({ name, kind }) });
   }));
 
-  router.patch('/profiles/:id', guarded(async (req, res) => {
+  router.patch('/profiles/:id', notForKids, guarded(async (req, res) => {
     const { name, kind } = req.body ?? {};
     res.json({ profile: await profiles.update(req.params.id, { name, kind }) });
   }));
 
-  router.delete('/profiles/:id', guarded(async (req, res) => {
+  router.delete('/profiles/:id', notForKids, guarded(async (req, res) => {
     await profiles.remove(req.params.id);
     res.json({ ok: true });
   }));
@@ -60,7 +53,15 @@ export function createProfilesRouter() {
   router.get('/kid-approvals', (req, res) => res.json({ approvals: content.listApprovals() }));
 
   router.post('/kid-approvals', notForKids, guarded(async (req, res) => {
-    res.json({ approval: await content.approve(req.body?.item) });
+    let approval;
+    try {
+      approval = await content.approve(req.body?.item);
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    res.json({ approval });
   }));
 
   // Keys contain ':' and '|'; Express decodes the :key parameter.
