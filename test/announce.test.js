@@ -484,6 +484,8 @@ describe('announcer', () => {
       assert.rejects(() => h.announcer.announceText({ text: 'Hello', pids: [pid], ...options }), (err) => err.statusCode === status);
     await refused({ pids: [] }, 400);
     await refused({ pids: [999] }, 400);
+    await refused({ pids: [0] }, 400);
+    await refused({ pids: [1.5] }, 400);
     await refused({ pids: [pid], volume: 101 }, 400);
     await refused({ pids: [pid], volume: 'loud' }, 400);
     await refused({ text: '   ' }, 400);

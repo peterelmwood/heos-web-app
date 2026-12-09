@@ -20,10 +20,11 @@ const asInt = (value, fallback) => {
  * Parse a `:pid` route parameter, rejecting anything that is not a player id.
  * Without this a request like `/api/players/oops` reaches the device as a
  * command with no pid and comes back as the speaker's own opaque error.
+ * HEOS pids are signed 32-bit integers and are often negative.
  */
 const requirePid = (value) => {
   const pid = Number.parseInt(value, 10);
-  if (!Number.isInteger(pid) || pid <= 0) {
+  if (!Number.isInteger(pid) || pid === 0) {
     const error = new Error(`Invalid player id: ${value}`);
     error.statusCode = 400;
     throw error;
