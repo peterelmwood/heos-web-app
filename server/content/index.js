@@ -9,6 +9,7 @@ import { Profiles } from '../profiles/profiles.js';
 import { createApple, createDeezer } from './catalogues.js';
 import { createAutoChecker, createMockChecker, createNoneChecker, createOnlineChecker } from './checkers.js';
 import { RateLimiter } from './limiter.js';
+import { HeadStart } from './headstart.js';
 import { ContentService } from './service.js';
 
 const file = (name, defaults) => new JsonFile(path.join(config.dataDir, name), defaults);
@@ -40,6 +41,11 @@ export const content = new ContentService({
   checker: createChecker(config.contentCheck),
   cacheFile: file('content-cache.json', () => ({ verdicts: {} })),
   approvalsFile: file('kid-approvals.json', () => ({ approvals: {} })),
+});
+
+export const headStart = new HeadStart({
+  getClient: () => (manager.client?.connected ? manager.client : null),
+  content,
 });
 
 /** Read every data file. Never rejects for a bad file: stores fall back to defaults. */

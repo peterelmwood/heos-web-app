@@ -11,7 +11,7 @@ import { manager } from './heos/manager.js';
 import { announcer, clips } from './announce/index.js';
 import { createAnnounceRouter } from './api/announce.js';
 import { createProfilesRouter } from './api/profiles.js';
-import { loadStores } from './content/index.js';
+import { headStart, loadStores } from './content/index.js';
 import { createApiRouter, apiErrorHandler } from './api/routes.js';
 import { attachWebSocket } from './ws/hub.js';
 
@@ -44,6 +44,8 @@ export async function start() {
   await new Promise((resolve) => server.listen(config.port, config.host, resolve));
   console.log(`[heos] Web UI listening on http://localhost:${config.port}`);
 
+  headStart.start();
+
   manager
     .init()
     .then((status) => {
@@ -58,6 +60,7 @@ export async function start() {
   const shutdown = async () => {
     console.log('\n[heos] Shutting down…');
     // Give rooms their music back before the connection goes away.
+    headStart.stop();
     await announcer.cancel().catch(() => {});
     await clips.dispose();
     await manager.shutdown();

@@ -16,6 +16,9 @@ import {
   titleLabel,
 } from '../server/content/normalise.js';
 import { JsonFile } from '../server/store/json-file.js';
+import { MockHeosDevice } from '../server/heos/mock/device.js';
+import { HeosClient } from '../server/heos/client.js';
+import { HeadStart } from '../server/content/headstart.js';
 import { ContentService } from '../server/content/service.js';
 import { RateLimiter } from '../server/content/limiter.js';
 import { CatalogueUnavailable, createApple, createDeezer } from '../server/content/catalogues.js';
@@ -565,5 +568,110 @@ describe('ContentService', () => {
       d.verdicts[k('C')] = { verdict: 'unknown' };
     });
     for (const n of ['A', 'B', 'C']) assert.equal(service.rating(song(n, 'X')), null);
+  });
+});
+
+describe('HeadStart', () => {
+  let dir;
+  let device;
+  let client;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'headstart-'));
+    device = new MockHeosDevice({ port: 0 });
+    const { host, port } = await device.start();
+    client = new HeosClient({ host, port });
+    await client.connect();
+  });
+  afterEach(async () => {
+    await client.close();
+    await device.stop();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const buildService = async (priorities) => {
+    const mock = createMockChecker();
+    const service = new ContentService({
+      checker: { lookup: (song, options) => { priorities.push(options?.priority); return mock.lookup(song, options); } },
+      cacheFile: new JsonFile(path.join(dir, 'cache.json'), () => ({ verdicts: {} })),
+      approvalsFile: new JsonFile(path.join(dir, 'approvals.json'), () => ({ approvals: {} })),
+    });
+    await service.load();
+    return service;
+  };
+
+  test('runOnce rates every playlist song, in the background', async () => {
+    const priorities = [];
+    const service = await buildService(priorities);
+    const headStart = new HeadStart({ getClient: () => client, content: service, setTimer: () => 0, clearTimer: () => {} });
+    const browse = await client.browse({ sid: 1025 });
+    const songs = [];
+    for (const playlist of browse.items) {
+      songs.push(...(await client.browse({ sid: 1025, cid: playlist.cid })).items.filter((i) => i.mid));
+    }
+    assert.ok(songs.length > 0);
+    const result = await headStart.runOnce();
+    assert.ok(result.songs >= songs.length);
+    for (const item of songs) assert.notEqual(service.rating(item), null, item.name);
+    assert.ok(priorities.length > 0);
+    assert.ok(priorities.every((p) => p === 'background'));
+  });
+
+  test('runOnce skips without a client and shares an in-flight run', async () => {
+    const service = await buildService([]);
+    const none = new HeadStart({ getClient: () => null, content: service, setTimer: () => 0, clearTimer: () => {} });
+    assert.deepEqual(await none.runOnce(), { songs: 0 });
+    const headStart = new HeadStart({ getClient: () => client, content: service, setTimer: () => 0, clearTimer: () => {} });
+    const first = headStart.runOnce();
+    assert.equal(headStart.runOnce(), first);
+    await first;
+  });
+
+  test('a browse error is logged and the walk continues; a looping tree ends', async () => {
+    const service = await buildService([]);
+    const real = client.browse.bind(client);
+    let calls = 0;
+    const flaky = {
+      browse: async (args) => {
+        calls += 1;
+        if (args.sid === 1025 && args.cid === undefined) throw new Error('boom');
+        if (args.sid === 1026) {
+          return { items: [{ type: 'container', container: true, sid: 1026, cid: 'loop', name: 'Loop' }], total: 1 };
+        }
+        return real(args);
+      },
+    };
+    const headStart = new HeadStart({ getClient: () => flaky, content: service, setTimer: () => 0, clearTimer: () => {} });
+    const originalWarn = console.warn;
+    const lines = [];
+    console.warn = (line) => lines.push(line);
+    try {
+      await headStart.runOnce();
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.ok(lines.some((l) => String(l).includes('boom')));
+    assert.ok(calls < 100);
+  });
+
+  test('start schedules, stop cancels and makes later runs no-ops', async () => {
+    const service = await buildService([]);
+    const timers = [];
+    const cleared = [];
+    const headStart = new HeadStart({
+      getClient: () => client,
+      content: service,
+      firstDelayMs: 5,
+      everyMs: 10,
+      setTimer: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+      clearTimer: (t) => cleared.push(t),
+    });
+    headStart.start();
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 5);
+    headStart.stop();
+    assert.deepEqual(cleared, [timers[0]]);
+    await timers[0].fn();
+    assert.equal(timers.length, 1);
   });
 });
