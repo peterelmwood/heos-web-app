@@ -6,7 +6,9 @@
  */
 
 import {
+  loadProfiles,
   mergePlayerState,
+  profilesStale,
   refreshPlayers,
   refreshQueue,
   refreshSources,
@@ -20,6 +22,7 @@ import {
 let socket = null;
 let retry = 0;
 let reconnectTimer = null;
+let opened = false;
 
 export function connectEvents() {
   const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
@@ -27,6 +30,9 @@ export function connectEvents() {
 
   socket.addEventListener('open', () => {
     retry = 0;
+    // Back after a drop (or the boot fetch failed): profiles may have changed or never loaded.
+    if (opened || profilesStale()) void loadProfiles();
+    opened = true;
     store.emit('socket', { connected: true });
   });
 

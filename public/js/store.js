@@ -75,42 +75,80 @@ api.setProfile(state.profileId);
 export const currentProfile = () => state.profiles.find((profile) => profile.id === state.profileId) ?? null;
 export const isKidProfile = () => currentProfile()?.kind === 'kid';
 
-/** Switch who is listening (null for none). Views reset and reload on `'profile'`. */
-export function setProfile(id) {
-  state.profileId = id || null;
+/** Bump the epoch and tell the views to reset and reload. */
+function profileChanged() {
   state.profileEpoch += 1;
-  if (state.profileId) localStorage.setItem(PROFILE_KEY, state.profileId);
-  else localStorage.removeItem(PROFILE_KEY);
-  api.setProfile(state.profileId);
   store.emit('profile', currentProfile());
 }
 
+/** Switch who is listening (null for none). Views reset and reload on `'profile'`. */
+export function setProfile(id) {
+  state.profileId = id || null;
+  if (state.profileId) localStorage.setItem(PROFILE_KEY, state.profileId);
+  else localStorage.removeItem(PROFILE_KEY);
+  api.setProfile(state.profileId);
+  profileChanged();
+}
+
+/** After a failed profile fetch, try again after these delays, then give up until the WebSocket reconnects. */
+const PROFILE_RETRY_MS = [5_000, 15_000, 60_000];
+let profileRetry = { timer: null, attempt: 0, failed: false };
+let profileLoads = 0;
+
+/** True when the last profile fetch failed, so the list (and the chip) may be out of date. */
+export const profilesStale = () => profileRetry.failed;
+
+function scheduleProfileRetry() {
+  profileRetry.failed = true;
+  if (profileRetry.timer !== null || profileRetry.attempt >= PROFILE_RETRY_MS.length) return;
+  const delay = PROFILE_RETRY_MS[profileRetry.attempt];
+  profileRetry.attempt += 1;
+  profileRetry.timer = setTimeout(() => {
+    profileRetry.timer = null;
+    void loadProfiles();
+  }, delay);
+}
+
+function clearProfileRetry() {
+  clearTimeout(profileRetry.timer);
+  profileRetry = { timer: null, attempt: 0, failed: false };
+}
+
 /**
- * Fetch the profile list and drop a remembered profile that no longer exists.
- * A failure leaves things as they were and never blocks the app; a remembered
- * profile that cannot be verified is cleared so no request goes out under it.
+ * Fetch the profile list. Never rejects and never blocks the app.
+ *
+ * A failed fetch keeps the remembered profile id (and so keeps sending
+ * `X-Heos-Profile`: the server decides who is a kid) and retries on a short
+ * backoff; the id is cleared only when a successful fetch shows it is gone.
+ * When a fetch changes the active profile's id or whether it is a kid (it was
+ * removed, an adult tapped "Make kid", or the first fetch after a failed boot
+ * shows it is a kid), the epoch is bumped and `'profile'` is emitted, exactly
+ * as `setProfile` does, so the views reset.
  */
 export async function loadProfiles() {
-  let fetched = false;
+  const load = ++profileLoads;
+  let profiles;
   try {
-    const { profiles } = await api.profiles();
-    state.profiles = profiles;
-    fetched = true;
+    ({ profiles } = await api.profiles());
   } catch {
-    /* keep the previous list and the current id: a blip must not drop kid mode */
+    if (load === profileLoads) scheduleProfileRetry();
+    store.emit('profiles', state.profiles);
+    return state.profiles;
   }
-  if (fetched && state.profileId && !currentProfile()) {
-    state.profileId = null;
-    localStorage.removeItem(PROFILE_KEY);
-    api.setProfile(null);
-  }
-  if (!fetched && !state.profiles.length && state.profileId) {
-    // Boot with nothing to verify the remembered id against: carry on as an adult.
+  // An older fetch finishing late must not overwrite a newer answer.
+  if (load !== profileLoads) return state.profiles;
+  clearProfileRetry();
+
+  const beforeId = state.profileId;
+  const wasKid = isKidProfile();
+  state.profiles = profiles;
+  if (state.profileId && !currentProfile()) {
     state.profileId = null;
     localStorage.removeItem(PROFILE_KEY);
     api.setProfile(null);
   }
   store.emit('profiles', state.profiles);
+  if (state.profileId !== beforeId || isKidProfile() !== wasKid) profileChanged();
   return state.profiles;
 }
 

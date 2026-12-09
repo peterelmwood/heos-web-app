@@ -203,7 +203,8 @@ class App {
 
 async function boot() {
   const root = document.getElementById('app');
-  // First, so the profile header is right (or cleared) before any view requests data.
+  // First, so the profile header is right before any view requests data. A failed
+  // fetch keeps the remembered profile (its header still goes out) and retries.
   await loadProfiles();
   const app = new App(root);
 
