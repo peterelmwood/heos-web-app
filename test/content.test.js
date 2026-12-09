@@ -490,4 +490,69 @@ describe('ContentService', () => {
     assert.equal(await service.unapprove(key), false);
     assert.equal(service.isApproved(track), false);
   });
+
+  const quiet = (t) => t.mock.method(console, 'warn', () => {});
+
+  test('check never rejects: a failing song stays checking and is retried later', async (t) => {
+    const warn = quiet(t);
+    let broken = true;
+    const events = [];
+    const svc = new ContentService({
+      checker: { async lookup(s) { if (s.title === 'Bad' && broken) throw new Error('boom'); return 'clean'; } },
+      cacheFile: new JsonFile(path.join(dir, 'c2.json'), () => ({ verdicts: {} })),
+      approvalsFile: new JsonFile(path.join(dir, 'a2.json'), () => ({ approvals: {} })),
+      now: () => clock,
+    });
+    svc.on('verdicts', (e) => events.push(e));
+    await svc.check([song('Good', 'X'), song('Bad', 'X')]);
+    assert.equal(svc.kidStatus(song('Good', 'X')), 'allowed');
+    assert.equal(svc.kidStatus(song('Bad', 'X')), 'checking');
+    assert.equal(events.length, 1);
+    assert.equal(warn.mock.callCount(), 1);
+    broken = false;
+    await svc.check([song('Bad', 'X')]);
+    assert.equal(svc.kidStatus(song('Bad', 'X')), 'allowed');
+  });
+
+  test('check survives a failing cache write and a throwing listener', async (t) => {
+    quiet(t);
+    const { service } = await build({ A: 'clean' });
+    service.cacheFile.update = async () => { throw new Error('disk full'); };
+    let emitted = 0;
+    service.on('verdicts', () => { emitted += 1; throw new Error('listener'); });
+    await service.check([song('A', 'X')]);
+    assert.equal(emitted, 1);
+    assert.equal(service.rating(song('A', 'X')), 'clean');
+  });
+
+  test('unapprove ignores inherited keys', async () => {
+    const { service } = await build();
+    assert.equal(await service.unapprove('constructor'), false);
+  });
+
+  test('approve rejects unsupported and untitled items', async () => {
+    const { service } = await build();
+    await assert.rejects(service.approve({ type: 'playlist', name: 'Mix' }), TypeError);
+    await assert.rejects(service.approve({ type: 'media_input', name: 'AUX', playableInput: true }), TypeError);
+    await assert.rejects(service.approve({ type: 'container', name: 'Folder' }), TypeError);
+    await assert.rejects(service.approve({ type: 'song', name: '', artist: 'X' }), TypeError);
+    await assert.rejects(service.approve({ type: 'station', name: '  ' }), TypeError);
+  });
+
+  test('null items do not throw', async () => {
+    const { service } = await build();
+    assert.equal(service.rating(null), null);
+    assert.equal(service.kidStatus(null), 'checking');
+  });
+
+  test('malformed cache entries are re-checked', async () => {
+    const { service } = await build();
+    const k = (n) => songKey(songOf(song(n, 'X')));
+    await service.cacheFile.update((d) => {
+      d.verdicts[k('A')] = 'clean';
+      d.verdicts[k('B')] = { verdict: 'maybe', checkedAt: clock };
+      d.verdicts[k('C')] = { verdict: 'unknown' };
+    });
+    for (const n of ['A', 'B', 'C']) assert.equal(service.rating(song(n, 'X')), null);
+  });
 });

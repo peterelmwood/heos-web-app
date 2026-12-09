@@ -16,6 +16,7 @@ import { EventEmitter } from 'node:events';
 import { CatalogueUnavailable } from './catalogues.js';
 import { artistNames, normAlbum, normTitle, songKey, songOf, titleLabel } from './normalise.js';
 
+const VERDICTS = ['clean', 'explicit', 'unknown'];
 const UNKNOWN_RETRY_MS = 30 * 24 * 60 * 60 * 1000;
 
 const isAlbum = (item) => item?.type === 'album';
@@ -31,6 +32,7 @@ export class ContentService extends EventEmitter {
   #checker;
   #now;
   #inflight = new Map();
+  #memory = new Map(); // verdicts whose cache write failed
 
   constructor({ checker, cacheFile, approvalsFile, now = Date.now }) {
     super();
@@ -54,11 +56,16 @@ export class ContentService extends EventEmitter {
 
   /** @returns {'clean'|'explicit'|'unknown'|null} null means "needs a lookup" */
   rating(item) {
+    if (!item || typeof item !== 'object') return null;
     const label = titleLabel(songOf(item).title);
     if (label) return label;
-    const entry = this.#verdicts[songKey(songOf(item))];
-    if (!entry) return null;
-    if (entry.verdict === 'unknown' && this.#now() - entry.checkedAt > UNKNOWN_RETRY_MS) return null;
+    const key = songKey(songOf(item));
+    const stored = this.#verdicts;
+    const entry = Object.hasOwn(stored, key) ? stored[key] : this.#memory.get(key);
+    if (!entry || typeof entry !== 'object' || !VERDICTS.includes(entry.verdict)) return null;
+    if (entry.verdict === 'unknown') {
+      if (!Number.isFinite(entry.checkedAt) || this.#now() - entry.checkedAt > UNKNOWN_RETRY_MS) return null;
+    }
     return entry.verdict;
   }
 
@@ -80,6 +87,7 @@ export class ContentService extends EventEmitter {
 
   /** @returns {'allowed'|'blocked'|'checking'} */
   kidStatus(item) {
+    if (!item || typeof item !== 'object') return 'checking';
     if (isInput(item)) return 'allowed';
     if (this.isApproved(item)) return 'allowed';
     if (isStation(item)) return 'blocked';
@@ -115,6 +123,8 @@ export class ContentService extends EventEmitter {
       for (const key of mine.keys()) this.#inflight.set(key, batch.catch(() => {}));
       try {
         await batch;
+      } catch (error) {
+        console.warn(`[content] check failed: ${error?.message ?? error}`);
       } finally {
         for (const key of mine.keys()) this.#inflight.delete(key);
       }
@@ -127,27 +137,41 @@ export class ContentService extends EventEmitter {
       [...songs.values()].map((song) => this.#checker.lookup(song, { priority })),
     );
     const stored = [];
-    let failure = null;
+    const failures = new Set();
     [...songs.keys()].forEach((key, index) => {
       const result = settled[index];
-      if (result.status === 'fulfilled') stored.push([key, result.value]);
-      else if (!(result.reason instanceof CatalogueUnavailable)) failure ??= result.reason;
+      if (result.status === 'fulfilled' && VERDICTS.includes(result.value)) stored.push([key, result.value]);
+      else if (result.status === 'rejected' && !(result.reason instanceof CatalogueUnavailable)) {
+        failures.add(result.reason?.message ?? String(result.reason));
+      }
     });
-    if (stored.length) {
-      const checkedAt = this.#now();
+    for (const message of failures) console.warn(`[content] lookup failed: ${message}`);
+    if (!stored.length) return;
+    const checkedAt = this.#now();
+    try {
       await this.cacheFile.update((doc) => {
         doc.verdicts ??= {};
         for (const [key, verdict] of stored) doc.verdicts[key] = { verdict, checkedAt };
       });
-      this.emit('verdicts', { keys: stored.map(([key]) => key) });
+    } catch (error) {
+      console.warn(`[content] cannot save verdict cache: ${error?.message ?? error}`);
+      for (const [key, verdict] of stored) this.#memory.set(key, { verdict, checkedAt });
     }
-    if (failure) throw failure;
+    try {
+      this.emit('verdicts', { keys: stored.map(([key]) => key) });
+    } catch (error) {
+      console.warn(`[content] verdicts listener failed: ${error?.message ?? error}`);
+    }
   }
 
   /** @returns {Promise<{key: string, label: string, kind: 'song'|'album'|'station'}>} */
   async approve(item) {
-    const key = this.approvalKeyFor(item);
+    if (!item || typeof item !== 'object' || isInput(item) || !(isAlbum(item) || isStation(item) || isSong(item))) {
+      throw new TypeError('only songs, albums and stations can be approved');
+    }
     const kind = isAlbum(item) ? 'album' : isStation(item) ? 'station' : 'song';
+    if (!normTitle(songOf(item).title)) throw new TypeError('cannot approve an item without a title');
+    const key = this.approvalKeyFor(item);
     const { artist, title } = songOf(item);
     const dash = (name) => (artist ? `${name} — ${artist}` : name);
     const label = kind === 'station' ? String(item.name ?? '') : dash(title);
@@ -160,7 +184,7 @@ export class ContentService extends EventEmitter {
 
   /** @returns {Promise<boolean>} true if something was removed */
   async unapprove(key) {
-    if (!this.#approvals[key]) return false;
+    if (!Object.hasOwn(this.#approvals, key)) return false;
     await this.approvalsFile.update((doc) => { delete doc.approvals?.[key]; });
     return true;
   }
