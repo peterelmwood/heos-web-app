@@ -257,7 +257,7 @@ describe('checkers', () => {
     assert.match(f.calls[0].url, /^https:\/\/api\.deezer\.com\/search\?limit=25&q=/);
     assert.equal(f.calls[0].url.includes('artist:"'), false);
     assert.equal(f.calls[0].url.includes(encodeURIComponent(searchText({ artist: 'Yuki & Co', title: 'Hello (Live)' }))), true);
-    assert.equal(f.calls[0].rest.length, 0);
+    assert.equal(f.calls[0].rest[0]?.headers, undefined);
     assert.deepEqual(limiter.scheduled, [{ priority: 'kid' }]);
     assert.deepEqual(out[0], { artist: 'Yuki', title: 'Hello', album: 'Alb', explicit: false });
     assert.equal(out[1].explicit, undefined);
@@ -280,6 +280,36 @@ describe('checkers', () => {
     const limiter = makeLimiter();
     await assert.rejects(createApple({ fetch: fakeFetch(reply({}, 429)), limiter }).search(song, { priority: 'kid' }), CatalogueUnavailable);
     assert.deepEqual(limiter.paused, [30000]);
+  });
+
+  test('requests carry a timeout signal and nothing else', async () => {
+    for (const create of [createDeezer, createApple]) {
+      const f = fakeFetch(reply({ data: [], results: [] }));
+      await create({ fetch: f, limiter: makeLimiter() }).search(song, { priority: 'kid' });
+      assert.equal(f.calls[0].rest.length, 1);
+      assert.deepEqual(Object.keys(f.calls[0].rest[0]), ['signal']);
+      assert.ok(f.calls[0].rest[0].signal instanceof AbortSignal);
+    }
+  });
+
+  test('a request that never answers is aborted and becomes CatalogueUnavailable', async () => {
+    // Resolves never; rejects only when its signal aborts.
+    const hang = (url, init) => new Promise((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal.reason));
+    });
+    for (const create of [createDeezer, createApple]) {
+      const limiter = makeLimiter();
+      const search = create({ fetch: hang, limiter, timeoutMs: 20 }).search(song, { priority: 'kid' });
+      let guard;
+      const tooLong = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('request was never aborted')), 2000); });
+      try {
+        await assert.rejects(Promise.race([search, tooLong]),
+          (error) => error instanceof CatalogueUnavailable && error.cause?.name === 'TimeoutError');
+      } finally {
+        clearTimeout(guard);
+      }
+      assert.deepEqual(limiter.paused, []);
+    }
   });
 
   test('network failure, other status or bad body throws without pausing', async () => {
