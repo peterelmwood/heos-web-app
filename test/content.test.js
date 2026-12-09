@@ -525,6 +525,17 @@ describe('ContentService', () => {
     assert.equal(service.rating(song('A', 'X')), 'clean');
   });
 
+  test('hasApproval is true only for a direct approval, not one inherited from the album', async () => {
+    const { service } = await build();
+    const track = song('Afterparty', 'Yuki & the Static', 'Loud Colours');
+    const album = { type: 'album', name: 'Loud Colours', artist: 'Yuki & the Static' };
+    await service.approve(album);
+    assert.equal(service.isApproved(track), true);
+    assert.equal(service.hasApproval(service.approvalKeyFor(track)), false);
+    assert.equal(service.hasApproval(service.approvalKeyFor(album)), true);
+    assert.equal(service.hasApproval('toString'), false);
+  });
+
   test('unapprove ignores inherited keys', async () => {
     const { service } = await build();
     assert.equal(await service.unapprove('constructor'), false);

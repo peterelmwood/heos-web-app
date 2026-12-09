@@ -10,6 +10,9 @@ import { Router } from 'express';
 import { manager } from '../heos/manager.js';
 import { renderArt } from './art.js';
 import { ADD_CRITERIA, SOURCE_IDS } from '../heos/protocol.js';
+import { content } from '../content/index.js';
+import { isKid } from './profiles.js';
+import { presentList } from './kids.js';
 
 const asInt = (value, fallback) => {
   const parsed = Number.parseInt(value, 10);
@@ -148,7 +151,7 @@ export function createApiRouter() {
       start: asInt(req.query.start, 0),
       count: asInt(req.query.count, 200),
     });
-    res.json(queue);
+    res.json(presentList(queue, { kid: isKid(req), content }));
   }));
 
   router.post('/players/:pid/queue/play', route(async (req, res) => {
@@ -200,7 +203,7 @@ export function createApiRouter() {
       start: asInt(req.query.start, 0),
       count: asInt(req.query.count, 100),
     });
-    res.json(result);
+    res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 
   router.get('/search-criteria', route(async (req, res) => {
@@ -221,7 +224,7 @@ export function createApiRouter() {
       start: asInt(req.query.start, 0),
       count: asInt(req.query.count, 50),
     });
-    res.json(result);
+    res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 
   /** The action-sheet endpoint: Play Now / Play Next / Add to End / Replace. */

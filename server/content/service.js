@@ -75,6 +75,11 @@ export class ContentService extends EventEmitter {
     return `song:${songKey(songOf(item))}`;
   }
 
+  /** True only when `key` itself is approved (not inherited from an album). */
+  hasApproval(key) {
+    return Object.hasOwn(this.#approvals, key);
+  }
+
   isApproved(item) {
     const approvals = this.#approvals;
     if (approvals[this.approvalKeyFor(item)]) return true;

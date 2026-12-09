@@ -219,3 +219,122 @@ test('a corrupt profiles.json does not stop the server starting', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+describe('browse, search and queue filtering', () => {
+  const TUNEIN = 3;
+  let call;
+  let kid;
+  let shared34;
+  let release;
+  let kidProfile;
+  before(async () => {
+    await new Promise((resolve, reject) => {
+      withServer({ port: 3434 }, ({ baseUrl }) => {
+        call = api(baseUrl);
+        shared34 = baseUrl;
+        resolve();
+        return new Promise((done) => { release = done; });
+      }).then(() => {}, reject);
+    });
+    kidProfile = (await call('POST', '/profiles', { name: 'Filter Kid', kind: 'kid' })).body.profile;
+    kid = api(shared34, { 'X-Heos-Profile': kidProfile.id });
+  });
+  after(() => release?.());
+
+  const tracksOf = (body) => body.items.map((item) => item.name);
+  const BLOCKED = ['Afterparty', 'Bubblegum Static', 'Supercut'];
+
+  test('a kid browsing Loud Colours ends up without the explicit and unknown tracks', async () => {
+    const cid = await loudColoursCid(call);
+    const first = await kid('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`);
+    assert.equal(first.status, 200);
+    for (const name of BLOCKED) assert.ok(!tracksOf(first.body).includes(name), `${name} is never shown`);
+    const settled = await until(async () => {
+      const result = (await kid('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body;
+      return result.checking === 0 ? result : null;
+    }, { timeout: 5000, message: 'the checks to finish' });
+    for (const name of BLOCKED) assert.ok(!tracksOf(settled).includes(name));
+    assert.equal(settled.hidden, 3);
+    assert.equal(settled.rawReturned, 7);
+    assert.equal(settled.items.length, 4);
+  });
+
+  test('a kid searching for static sees no explicit tracks', async () => {
+    const find = async () => (await kid('GET', `/search?sid=${LOCAL_MUSIC}&q=static`)).body;
+    const result = await until(async () => {
+      const body = await find();
+      return body.checking === 0 ? body : null;
+    }, { timeout: 5000, message: 'the checks to finish' });
+    assert.ok(!tracksOf(result).includes('Bubblegum Static'));
+    assert.ok(result.rawReturned >= result.items.length);
+  });
+
+  test('adults see every track, annotated, without waiting', async () => {
+    const cid = await loudColoursCid(call);
+    const body = (await call('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body;
+    assert.equal(body.items.length, 7);
+    assert.equal(body.hidden, undefined);
+    const byName = (result) => Object.fromEntries(result.items.map((item) => [item.name, item]));
+    // Make sure the checks have run (the kid requests above triggered them).
+    const settled = await until(async () => {
+      const result = (await call('GET', `/browse?sid=${LOCAL_MUSIC}&cid=${cid}`)).body;
+      return byName(result).Afterparty.rating === 'explicit' ? result : null;
+    }, { timeout: 5000, message: 'Afterparty to be rated' });
+    const tracks = byName(settled);
+    assert.equal(tracks.Supercut.rating, 'unknown');
+    assert.equal(tracks.Afterparty.kidApproved, false);
+    assert.ok(tracks.Afterparty.approvalKey);
+  });
+
+  test('album and artist lists are not filtered for kids', async () => {
+    const adult = (await call('GET', `/browse?sid=${LOCAL_MUSIC}&cid=albums`)).body;
+    const kids = (await kid('GET', `/browse?sid=${LOCAL_MUSIC}&cid=albums`)).body;
+    assert.equal(kids.items.length, adult.items.length);
+    assert.equal(kids.hidden, 0);
+    const artists = (await kid('GET', `/browse?sid=${LOCAL_MUSIC}&cid=artists`)).body;
+    assert.equal(artists.hidden, 0);
+    assert.ok(artists.items.length > 0);
+  });
+
+  /** Walk TuneIn from the root until a station row turns up. */
+  async function stationsAs(who) {
+    const found = [];
+    const walk = async (cid, depth) => {
+      const result = (await who('GET', `/browse?sid=${TUNEIN}${cid ? `&cid=${encodeURIComponent(cid)}` : ''}`)).body;
+      for (const item of result.items) {
+        if (item.type === 'station') found.push(item);
+        else if (item.container && depth < 2) await walk(item.cid, depth + 1);
+      }
+    };
+    await walk(undefined, 0);
+    return found;
+  }
+
+  test('TuneIn shows a kid no stations until one is approved', async () => {
+    const all = await stationsAs(call);
+    assert.ok(all.length > 3, 'adults see the stations');
+    assert.deepEqual(await stationsAs(kid), []);
+    const chosen = all.find((station) => station.name === 'Jazz24') ?? all[0];
+    assert.equal(chosen.kidApproved, false);
+    assert.equal((await call('POST', '/kid-approvals', { item: chosen })).status, 200);
+    assert.deepEqual((await stationsAs(kid)).map((station) => station.name), [chosen.name]);
+    const again = (await stationsAs(call)).find((station) => station.name === chosen.name);
+    assert.equal(again.kidApproved, true);
+  });
+
+  test('a kid queue view omits blocked tracks while the HEOS queue is untouched', async () => {
+    const { players } = (await call('GET', '/players')).body;
+    const pid = players[0].pid;
+    const cid = await loudColoursCid(call);
+    assert.equal((await call('POST', '/play', { pid, sid: LOCAL_MUSIC, cid, action: 'REPLACE_AND_PLAY' })).status, 200);
+    const adult = (await call('GET', `/players/${pid}/queue`)).body;
+    assert.equal(adult.items.length, 7);
+    const view = await until(async () => {
+      const body = (await kid('GET', `/players/${pid}/queue`)).body;
+      return body.checking === 0 ? body : null;
+    }, { timeout: 5000, message: 'the queue checks to finish' });
+    assert.equal(view.hidden, 3);
+    assert.equal(view.items.length, 4);
+    assert.equal((await call('GET', `/players/${pid}/queue`)).body.items.length, 7);
+  });
+});
