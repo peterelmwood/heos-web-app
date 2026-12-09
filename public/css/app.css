@@ -328,6 +328,17 @@ img {
   padding: 2px 8px;
 }
 
+.row__badge--explicit {
+  color: var(--text-dim);
+}
+
+.listnote {
+  padding: 10px 16px 14px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-faint);
+}
+
 .equalizer {
   display: flex;
   align-items: flex-end;

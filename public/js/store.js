@@ -187,7 +187,13 @@ export async function refreshQueue(pid = state.targetPid) {
   const epoch = state.profileEpoch;
   const queue = await api.queue(pid, { count: 300 });
   if (epoch !== state.profileEpoch) return state.queue;
-  state.queue = { pid: Number(pid), items: queue.items, total: queue.total ?? queue.items.length };
+  state.queue = {
+    pid: Number(pid),
+    items: queue.items,
+    total: queue.total ?? queue.items.length,
+    hidden: queue.hidden ?? 0,
+    checking: queue.checking ?? 0,
+  };
   store.emit('queue', state.queue);
   return state.queue;
 }

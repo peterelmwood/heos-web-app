@@ -54,6 +54,8 @@ export function connectEvents() {
       handleHeosEvent(data.event, data.state);
     } else if (data.type === 'announcement') {
       setAnnouncement(data.announcement);
+    } else if (data.type === 'verdicts') {
+      store.emit('verdicts', data.count);
     }
   });
 }

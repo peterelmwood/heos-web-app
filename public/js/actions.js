@@ -14,6 +14,7 @@ import {
   beginInteraction,
   controlPid,
   endInteraction,
+  isKidProfile,
   refreshQueue,
   setLocalVolume,
   setTarget,
@@ -67,8 +68,13 @@ export async function playItem(item, action = 'PLAY_NOW', context = {}) {
     sid: item.sid,
     // Tracks need the container they live in; containers pass their own cid.
     cid: item.container ? item.cid : item.cid ?? context.containerCid,
-    mid: item.mid,
+    // The server treats any body with a `mid` as a song, so a kid's container play leaves it out.
+    mid: item.container && isKidProfile() ? undefined : item.mid,
     name: item.name,
+    // The server judges cid-less songs and stations on these fields.
+    artist: item.artist,
+    album: item.album,
+    type: item.type,
     action,
     isStation: isStation(item),
   };
@@ -77,7 +83,11 @@ export async function playItem(item, action = 'PLAY_NOW', context = {}) {
     ? `Playing ${item.name}`
     : `${ACTION_LABELS[action].replace(/ and Play$/, '')} · ${item.name}`;
 
-  const result = await attempt(() => api.play(payload), { success: verb });
+  const result = await attempt(() => api.play(payload));
+  if (result) {
+    const partial = item.container && Number(result.queued) < Number(result.total);
+    toast(partial ? `Queued ${result.queued} of ${result.total}` : verb);
+  }
   if (result && Number(state.queue.pid) === Number(pid)) void refreshQueue(pid).catch(() => {});
   return result;
 }
@@ -141,6 +151,21 @@ export function openItemActions(item, context = {}) {
         },
       });
     }
+  }
+
+  if (!isKidProfile() && item.approvalKey && (item.type === 'song' || item.type === 'album' || isStation(item))) {
+    items.push('divider');
+    items.push({
+      label: item.kidApproved ? 'Not OK for kids' : 'OK for kids',
+      icon: 'check',
+      onSelect: async () => {
+        const approving = !item.kidApproved;
+        const done = await attempt(() => (approving ? api.approve(item) : api.unapprove(item.approvalKey)));
+        if (!done) return;
+        item.kidApproved = approving;
+        toast(approving ? 'OK for kids' : 'No longer OK for kids');
+      },
+    });
   }
 
   items.push('divider');
