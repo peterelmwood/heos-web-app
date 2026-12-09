@@ -145,8 +145,20 @@ Every song gets one of four verdicts: **clean**, **explicit**, **unknown** (Appl
     search take seconds instead of minutes; Apple stays as a second opinion.)*
   - looks up **a whole album in one call** where it can;
   - pushes a WebSocket message when verdicts arrive, so open screens refill (`server/ws/hub.js`).
-- **Matching a HEOS song to the catalogues** uses artist + title (+ album when known), normalised, and
-  edition markers in the name ("Clean", "Edited", "Radio Edit", "Explicit") when present.
+- **The source's own label wins.** Amazon Music, the family's streaming service, puts **"[Explicit]"**
+  (and occasionally "[Clean]") in track titles. A song carrying such a label gets that verdict straight
+  away, with no lookup, and no catalogue answer can override it. *(Found in the matching test below: the
+  catalogues matched the clean edition for 5 of the 10 Amazon tracks labelled "[Explicit]", which under
+  the "can't tell editions apart → show" rule would have shown them to kids.)*
+- **Catalogue queries are loose, comparison is strict.** Send the primary artist and the title with
+  version notes removed as plain search text (Deezer's quoted `artist:"…" track:"…"` syntax missed
+  songs as ordinary as "Zombie" by The Cranberries); then apply the strict rule below to the results.
+- **Matching a HEOS song to the catalogues is strict:** a candidate matches only when **artist and title
+  both agree** after normalising (case, punctuation, "feat." credits, and version suffixes such as
+  "(Remastered 2011)" or "- Live"). **No artist from HEOS → unknown.** Album only breaks ties between
+  candidates that already match. Edition markers in the name ("Clean", "Edited", "Radio Edit",
+  "Explicit") decide the edition when present. Where a source's own track id maps exactly to a catalogue
+  (e.g. Deezer tracks played through HEOS), the builder may use it instead.
   - **Explicit and clean editions of the same song that can't be told apart → shown to kids** (treated
     as clean). *Peter's decision:* kids get clean edits of popular songs straight away, accepting that
     sometimes the explicit edition is the one that plays.
@@ -162,6 +174,26 @@ Every song gets one of four verdicts: **clean**, **explicit**, **unknown** (Appl
   `online` otherwise.
 - **Storage:** a data directory (default `./data`, overridable by environment variable, git-ignored)
   holding the profiles, the "OK for kids" list and the verdict cache.
+
+## Matching test (2026-12-08)
+
+A throwaway script read the family's real HEOS playlists and history (171 distinct songs; read-only)
+and ran the matching above against Deezer and Apple:
+
+| Result | Songs |
+| --- | --- |
+| Explicit, from Amazon's "[Explicit]" title label | 10 |
+| Clean, from the "[Clean]" label | 1 |
+| Clean via Deezer | 144 |
+| Clean via Apple (Deezer had no match) | 8 |
+| Can't tell editions apart → shown (none labelled "[Explicit]" by Amazon) | 5 |
+| Unknown → hidden until a parent approves | 3 (all obscure Disney/Amazon Original soundtrack cuts) |
+
+So about **98% get an answer automatically**, and the catalogues found no explicit song that Amazon
+hadn't already labelled. Limits of the test: the house has **no local media server** and **Amazon Music
+is the only signed-in service**, so this covers Amazon tracks in playlists and history only, and not a
+kid's search results. Normalising needed for real data: "(From "X" Soundtrack)" notes, several artists
+joined with "&", "%26" left in titles, and artists like "Chorus - Bambi".
 
 ## Left to the builder
 
