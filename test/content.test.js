@@ -12,6 +12,7 @@ import {
   songOf,
   titleLabel,
 } from '../server/content/normalise.js';
+import { RateLimiter } from '../server/content/limiter.js';
 
 describe('normalise', () => {
   test('titleLabel reads source labels', () => {
@@ -89,5 +90,92 @@ describe('normalise', () => {
       assert.equal(matchVerdict(song, [c({ album: 'Reload' }), c({ album: 'Hits', explicit: true })]), 'clean');
       assert.equal(matchVerdict(song, [c({ album: 'Hits' }), c({ album: 'Reload', explicit: true })]), 'explicit');
     });
+  });
+});
+
+describe('limiter', () => {
+  /** Fake clock: timers fire only when `advance` moves time past them. */
+  function fakeClock() {
+    let time = 0;
+    let timers = [];
+    return {
+      now: () => time,
+      setTimer: (fn, ms) => {
+        const timer = { at: time + ms, fn };
+        timers.push(timer);
+        return timer;
+      },
+      async advance(ms) {
+        const target = time + ms;
+        for (;;) {
+          timers.sort((a, b) => a.at - b.at);
+          const next = timers[0];
+          if (!next || next.at > target) break;
+          timers.shift();
+          time = Math.max(time, next.at);
+          next.fn();
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        time = target;
+        await new Promise((resolve) => setImmediate(resolve));
+      },
+    };
+  }
+
+  function setup(limit = 2, intervalMs = 1000) {
+    const clock = fakeClock();
+    const limiter = new RateLimiter({ limit, intervalMs, now: clock.now, setTimer: clock.setTimer });
+    const started = [];
+    const add = (name, priority) => limiter.schedule(async () => { started.push(name); return name; }, { priority });
+    return { clock, limiter, started, add };
+  }
+
+  test('never starts more than limit tasks per interval', async () => {
+    const { clock, started, add } = setup(2, 1000);
+    for (let i = 1; i <= 5; i += 1) add(`t${i}`, 'background');
+    await clock.advance(0);
+    assert.equal(started.length, 2);
+    await clock.advance(1000);
+    assert.equal(started.length, 4);
+    await clock.advance(1000);
+    assert.equal(started.length, 5);
+  });
+
+  test('kid tasks jump ahead of queued background tasks', async () => {
+    const { clock, started, add } = setup(1, 1000);
+    add('first', 'background');
+    add('b1', 'background');
+    add('b2', 'background');
+    add('b3', 'background');
+    add('kid', 'kid');
+    await clock.advance(0);
+    assert.deepEqual(started, ['first']);
+    await clock.advance(1000);
+    assert.deepEqual(started, ['first', 'kid']);
+    await clock.advance(3000);
+    assert.deepEqual(started, ['first', 'kid', 'b1', 'b2', 'b3']);
+  });
+
+  test('pause() delays every queued task', async () => {
+    const { clock, limiter, started, add } = setup(5, 1000);
+    limiter.pause(30000);
+    add('a', 'kid');
+    add('b', 'background');
+    assert.equal(limiter.pending, 2);
+    await clock.advance(29999);
+    assert.equal(started.length, 0);
+    await clock.advance(1);
+    assert.deepEqual(started, ['a', 'b']);
+    assert.equal(limiter.pending, 0);
+  });
+
+  test('a rejected task rejects its own promise only', async () => {
+    const { clock, limiter, started, add } = setup(5, 1000);
+    const bad = limiter.schedule(async () => { throw new Error('boom'); }, { priority: 'kid' });
+    const good = add('ok', 'background');
+    await assert.rejects(bad, /boom/);
+    assert.equal(await good, 'ok');
+    await clock.advance(0);
+    assert.deepEqual(started, ['ok']);
   });
 });
