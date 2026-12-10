@@ -10,6 +10,29 @@ const bool = (value, fallback = false) => {
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
 };
 
+/** The most silence an announcement setting may add: a typo should not make every announcement minutes long. */
+const MAX_SETTING_MS = 10_000;
+
+/**
+ * Read a whole number of milliseconds, 0 to 10 000.
+ *
+ * Unset gives `undefined`, meaning "use the default". So does a value that is
+ * not valid, after a warning, so a typo in the service file leaves
+ * announcements working rather than stopping the server.
+ *
+ * @param {string|undefined} raw
+ * @param {string} name the environment variable, for the warning
+ * @returns {number|undefined}
+ */
+export function parseMsSetting(raw, name) {
+  if (raw === undefined || raw === '') return undefined;
+  const text = String(raw).trim();
+  const value = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (Number.isInteger(value) && value <= MAX_SETTING_MS) return value;
+  console.warn(`[heos] Ignoring ${name}=${JSON.stringify(raw)}: expected whole milliseconds from 0 to ${MAX_SETTING_MS}; using the default`);
+  return undefined;
+}
+
 export const config = {
   /** HTTP port for the web UI and REST API. */
   port: Number(process.env.PORT ?? 3000),
@@ -36,6 +59,15 @@ export const config = {
     /** Shell command that reads $HEOS_TTS_TEXT_FILE and writes a WAV to $HEOS_TTS_OUTPUT. */
     command: process.env.HEOS_TTS_COMMAND || null,
     voice: process.env.HEOS_TTS_VOICE || null,
+  },
+  /** Announcement playback. Unset values fall back to the announcer's defaults. */
+  announce: {
+    /** Silence before each WAV announcement, in ms (default 750). */
+    leadMs: parseMsSetting(process.env.HEOS_ANNOUNCE_LEAD_MS, 'HEOS_ANNOUNCE_LEAD_MS'),
+    /** Silence after each WAV announcement, in ms (default 1000). */
+    tailMs: parseMsSetting(process.env.HEOS_ANNOUNCE_TAIL_MS, 'HEOS_ANNOUNCE_TAIL_MS'),
+    /** Log a timeline of each announcement, for diagnosing playback on real speakers. */
+    debug: bool(process.env.HEOS_ANNOUNCE_DEBUG),
   },
   /** Where profiles, approvals and the verdict cache are kept. */
   dataDir: process.env.HEOS_DATA_DIR || path.join(projectRoot, 'data'),

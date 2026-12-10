@@ -583,7 +583,9 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
       const result = await announcementFinished(previous);
       assert.equal(result.phase, 'done');
       assert.equal(result.text, 'door chime.wav');
-      assert.equal(result.durationMs, 500);
+      // 500 ms of audio, plus the silence every WAV announcement gets by
+      // default (750 ms before, 1000 ms after).
+      assert.equal(result.durationMs, 500 + 750 + 1000);
       assert.deepEqual(errors, []);
     } finally {
       await page.close();

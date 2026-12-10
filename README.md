@@ -135,6 +135,9 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_TTS_ENGINE` | `auto` | `auto`, `say`, `espeak`, `sapi`, `command`, `tone`, or `none` |
 | `HEOS_TTS_VOICE` | — | Voice name passed to the speech engine |
 | `HEOS_TTS_COMMAND` | — | Your own speech command; see [Announcements](#announcements) |
+| `HEOS_ANNOUNCE_LEAD_MS` | `750` | Silence before each WAV announcement, in ms (0–10000; `0` turns it off) |
+| `HEOS_ANNOUNCE_TAIL_MS` | `1000` | Silence after each WAV announcement, in ms (0–10000; `0` turns it off) |
+| `HEOS_ANNOUNCE_DEBUG` | `0` | Log a timeline of each announcement; see [Announcements](#announcements) |
 
 Credentials are only ever sent to the speaker over the local `sign_in` command; nothing is stored on
 disk. (Profiles, kid approvals and content verdicts are kept in `HEOS_DATA_DIR`.) `HEOS_DATA_DIR`
@@ -195,6 +198,16 @@ placeholder is never used for real speakers.
   matters.
 - **There is no sign-in**, here or anywhere else in the app: anyone who can reach the port can make
   the speakers talk. Keep it on a network you trust, as you would the HEOS app itself.
+- **Announcements are padded with silence.** Some receivers (a Denon AVR-S970H, for one) take a
+  moment to become audible when a stream starts, and hold back the last of it when it stops — to
+  play it at the start of whatever comes next. So WAV clips (speech, recordings and WAV uploads) get
+  0.75 s of silence before the audio and 1 s after, which those receivers can lose harmlessly. Each
+  announcement takes about 1.75 s longer as a result; tune it with `HEOS_ANNOUNCE_LEAD_MS` and
+  `HEOS_ANNOUNCE_TAIL_MS`. MP3, M4A and FLAC uploads are played as sent, without padding.
+- **Diagnosing a speaker.** With `HEOS_ANNOUNCE_DEBUG=1` the server logs a timestamped line for each
+  step of each announcement — the clip and its length, the play request, every state the speaker
+  reports, how the wait ended, and what was restored — prefixed `[announce]`. The message text is
+  never logged.
 - **Kid profiles check song titles online.** Titles are checked online only when a kid profile
   exists. To tell whether a song is explicit, the song's title, artist and album — never a profile
   name — are sent to Deezer's and Apple's public catalogues. Set `HEOS_CONTENT_CHECK=none` to send

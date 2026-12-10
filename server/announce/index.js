@@ -24,10 +24,17 @@ export function speakerFacingOrigin() {
 
 export const clips = new ClipStore();
 
+/** Only what the operator set: anything else keeps the announcer's own default. */
+const timings = Object.fromEntries(
+  Object.entries({ leadMs: config.announce.leadMs, tailMs: config.announce.tailMs }).filter(([, value]) => value !== undefined),
+);
+
 export const announcer = new Announcer({
   manager,
   clips,
   tts: new Tts({ preference: config.tts.engine, command: config.tts.command, voice: config.tts.voice }),
   getBaseUrl: speakerFacingOrigin,
   isSimulated: () => manager.mode === 'mock',
+  timings,
+  log: config.announce.debug ? (line) => console.log(line) : null,
 });
