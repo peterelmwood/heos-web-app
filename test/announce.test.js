@@ -237,6 +237,30 @@ describe('padWav', () => {
     }
   });
 
+  test('a header claiming an absurd rate cannot make it allocate gigabytes', () => {
+    // 46 bytes that claim 500 MHz: padding as asked would be 1.75 GB of silence.
+    const hostile = rawWav({ data: Buffer.alloc(2), sampleRate: 500_000_000 });
+    const started = Date.now();
+    assert.equal(padWav(hostile, { leadMs: 750, tailMs: 1000 }), hostile);
+    assert.ok(Date.now() - started < 100, 'it should refuse before allocating anything');
+  });
+
+  test('a header whose sizes do not agree with each other is left alone', () => {
+    const wav = rawWav({ data: ramp(400) });
+    wav.writeUInt16LE(3, 32); // block align: 3 bytes for 16-bit mono
+    assert.equal(padWav(wav, { leadMs: 100, tailMs: 100 }), wav);
+
+    const rate = rawWav({ data: ramp(400) });
+    rate.writeUInt32LE(12_345, 28); // byte rate that is not sample rate × block align
+    assert.equal(padWav(rate, { leadMs: 100, tailMs: 100 }), rate);
+  });
+
+  test('a result larger than maxBytes is not built', () => {
+    const wav = rawWav({ data: ramp(400) }); // 1 kHz 16-bit: 2 bytes per ms
+    assert.equal(padWav(wav, { leadMs: 500, tailMs: 500, maxBytes: 1000 }), wav);
+    assert.notEqual(padWav(wav, { leadMs: 500, tailMs: 500, maxBytes: 4000 }), wav);
+  });
+
   test('an odd-sized result gets its pad byte, and a following chunk stays aligned', () => {
     // 8-bit mono at 1 kHz: one byte per millisecond.
     const odd = padWav(rawWav({ data: ramp(2), bitsPerSample: 8 }), { leadMs: 1, tailMs: 0 });

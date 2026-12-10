@@ -20,6 +20,7 @@ All Technical Context items were known from the codebase, so there were no NEEDS
 ## R3. Which WAV files can be padded safely
 
 - **Decision**: Pad only `fmt ` format tag 1 (PCM), or 0xFFFE (extensible) whose sub-format GUID starts with `0x0001`. Bits per sample must be 8, 16, 24 or 32, and `blockAlign` must be greater than 0. Everything else is returned unchanged.
+- **Header sanity**: the header must agree with itself (`blockAlign` = channels × bytes per sample, `byteRate` = `sampleRate` × `blockAlign`), with `sampleRate` at most 768 000. The padded file may be at most 64 MiB, and this is checked before allocation. The header comes from uploaded files, so without these checks a tiny file could demand gigabytes of silence (Codex review on PR #8).
 - **Rationale**: Silence is well defined only for integer PCM: unsigned 8-bit has its mid-point at `0x80`, and signed wider formats are 0. IEEE float (tag 3) is also silent at 0, but HEOS support for float WAV is unverified, so it is left alone, as are compressed formats (ADPCM, µ-law and others), where zero bytes are not silence. Returning the input unchanged can never make a clip worse than it is today.
 - **Sources**: Microsoft RIFF/WAVE specification (`WAVEFORMATEX`, `WAVEFORMATEXTENSIBLE`, `KSDATAFORMAT_SUBTYPE_PCM`). The engines that produce clips today (eSpeak NG `-w`, macOS `say --data-format=LEI16`, SAPI `SetOutputToWaveFile`, `encodeWav`, and browser recordings through `public/js/recorder.js`) all write 16-bit PCM.
 

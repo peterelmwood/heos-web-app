@@ -13,6 +13,14 @@ const WAVE = 0x57415645; // "WAVE"
 const FORMAT_PCM = 1;
 const FORMAT_EXTENSIBLE = 0xfffe;
 const MAX_CHUNK_BYTES = 0xffffffff;
+/** Well above any real audio rate; a header claiming more is not audio we should trust. */
+const MAX_SAMPLE_RATE = 768_000;
+/**
+ * The largest padded clip `padWav` will build. Its inputs come from an uploaded
+ * header, so without a ceiling a 46-byte file claiming an absurd sample rate
+ * could ask for gigabytes of silence.
+ */
+export const DEFAULT_MAX_PADDED_BYTES = 64 * 1024 * 1024;
 
 /**
  * Walk a WAV file's chunks as far as its audio.
@@ -96,10 +104,16 @@ export function parseWav(buffer, { totalBytes = buffer.length } = {}) {
   };
 }
 
-/** Plain integer PCM is the only encoding where we know what silence looks like. */
+/**
+ * Plain integer PCM is the only encoding where we know what silence looks like.
+ * The header must also agree with itself: its fields size the silence, and
+ * they come from whoever made the file.
+ */
 function isIntegerPcm(wav) {
   const pcm = wav.formatTag === FORMAT_PCM || (wav.formatTag === FORMAT_EXTENSIBLE && wav.subFormat === FORMAT_PCM);
-  return pcm && [8, 16, 24, 32].includes(wav.bitsPerSample) && wav.blockAlign > 0 && wav.sampleRate > 0;
+  if (!pcm || ![8, 16, 24, 32].includes(wav.bitsPerSample)) return false;
+  if (wav.channels < 1 || wav.sampleRate < 1 || wav.sampleRate > MAX_SAMPLE_RATE) return false;
+  return wav.blockAlign === wav.channels * (wav.bitsPerSample / 8) && wav.byteRate === wav.sampleRate * wav.blockAlign;
 }
 
 const positiveMs = (ms) => (Number.isFinite(ms) && ms > 0 ? ms : 0);
@@ -115,13 +129,14 @@ const positiveMs = (ms) => (Number.isFinite(ms) && ms > 0 ? ms : 0);
  * Only integer PCM is padded; anything else comes back as it was (the very
  * same buffer), as does a request for no padding. The input is never modified.
  * Every chunk around the audio is kept, and the sizes in the headers are made
- * to match the result.
+ * to match the result. A result larger than `maxBytes` is not built: the
+ * input comes back unpadded instead.
  *
  * @param {Buffer} buffer a complete audio file
- * @param {{leadMs?: number, tailMs?: number}} [options]
+ * @param {{leadMs?: number, tailMs?: number, maxBytes?: number}} [options]
  * @returns {Buffer}
  */
-export function padWav(buffer, { leadMs = 0, tailMs = 0 } = {}) {
+export function padWav(buffer, { leadMs = 0, tailMs = 0, maxBytes = DEFAULT_MAX_PADDED_BYTES } = {}) {
   const lead = positiveMs(leadMs);
   const tail = positiveMs(tailMs);
   if ((!lead && !tail) || !Buffer.isBuffer(buffer)) return buffer;
@@ -137,20 +152,18 @@ export function padWav(buffer, { leadMs = 0, tailMs = 0 } = {}) {
   const padByte = dataBytes % 2;
   const rest = buffer.subarray(wav.afterData);
   const total = wav.dataStart + dataBytes + padByte + rest.length;
-  if (dataBytes > MAX_CHUNK_BYTES || total - 8 > MAX_CHUNK_BYTES) return buffer;
+  // Decided before anything is allocated.
+  if (total > maxBytes || dataBytes > MAX_CHUNK_BYTES || total - 8 > MAX_CHUNK_BYTES) return buffer;
 
+  // One allocation, filled in place: no intermediate silence buffers.
   const fill = wav.bitsPerSample === 8 ? 0x80 : 0; // 8-bit PCM is unsigned
-  const out = Buffer.concat(
-    [
-      buffer.subarray(0, wav.dataStart),
-      Buffer.alloc(leadBytes, fill),
-      buffer.subarray(wav.dataStart, wav.dataStart + wav.dataBytes),
-      Buffer.alloc(tailBytes, fill),
-      Buffer.alloc(padByte),
-      rest,
-    ],
-    total,
-  );
+  const out = Buffer.allocUnsafe(total);
+  let at = buffer.copy(out, 0, 0, wav.dataStart);
+  out.fill(fill, at, (at += leadBytes));
+  at += buffer.copy(out, at, wav.dataStart, wav.dataStart + wav.dataBytes);
+  out.fill(fill, at, (at += tailBytes));
+  if (padByte) out[at++] = 0;
+  buffer.copy(out, at, wav.afterData);
   out.writeUInt32LE(dataBytes, wav.dataOffset + 4);
   out.writeUInt32LE(total - 8, 4);
   return out;
