@@ -4,7 +4,7 @@
  */
 
 import { api } from '../api.js';
-import { artwork, fill, formatTime, h } from '../dom.js';
+import { artwork, debounce, fill, formatTime, h, listNote } from '../dom.js';
 import { icon } from '../icons.js';
 import { bindVolumeSlider, chooseRoom, transport } from '../actions.js';
 import { showSheet } from '../components/sheet.js';
@@ -13,6 +13,7 @@ import {
   controlPid,
   groupOf,
   interaction,
+  isKidProfile,
   nowPlayingOf,
   refreshQueue,
   state,
@@ -43,6 +44,13 @@ export class NowPlayingView {
     store.on('queue', () => {
       if (this.mode === 'queue') this.render();
     });
+    // Catalogue checks finished: a kid's queue may now show songs that were still being checked.
+    const recheck = debounce(() => {
+      const pid = state.queue.pid;
+      if (isKidProfile() && pid && state.queue.checking > 0) void refreshQueue(pid).catch(() => {});
+    }, 500);
+    store.on('verdicts', recheck);
+    store.on('profile', () => recheck.cancel());
   }
 
   async activate() {
@@ -285,8 +293,17 @@ export class NowPlayingView {
       ),
     );
 
+    const { hidden = 0, checking = 0 } = state.queue;
+    const note = listNote(hidden, checking);
+
     if (!items.length) {
-      return [header, h('div.empty', null, h('div.empty__title', null, 'Queue is empty'), 'Pick something from the Music tab.')];
+      return [
+        header,
+        hidden > 0
+          ? h('div.empty', null, h('div.empty__title', null, `All ${hidden} hidden`), 'Nothing in the queue is available on this profile.')
+          : h('div.empty', null, h('div.empty__title', null, 'Queue is empty'), 'Pick something from the Music tab.'),
+        hidden > 0 && checking > 0 ? note : null,
+      ];
     }
 
     return [
@@ -330,6 +347,7 @@ export class NowPlayingView {
           ),
         ),
       ),
+      note,
     ];
   }
 

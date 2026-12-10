@@ -10,6 +10,7 @@
 import { WebSocketServer } from 'ws';
 import { announcer } from '../announce/index.js';
 import { manager } from '../heos/manager.js';
+import { content } from '../content/index.js';
 
 /** Events that are worth a follow-up query before broadcasting. */
 const ENRICHED = new Set([
@@ -45,6 +46,7 @@ export function attachWebSocket(server) {
 
   manager.on('status', (status) => broadcast({ type: 'status', status }));
   manager.on('log', (message) => broadcast({ type: 'log', message }));
+  content.on('verdicts', ({ keys }) => broadcast({ type: 'verdicts', count: keys.length }));
   announcer.on('update', (announcement) => broadcast({ type: 'announcement', announcement }));
 
   manager.on('heos-event', async (event) => {

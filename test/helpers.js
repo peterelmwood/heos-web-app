@@ -2,6 +2,8 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,12 +17,15 @@ export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
  * @param {string} [options.entry] script to run
  * @param {string} [options.cwd]
  * @param {number} options.port
+ * @param {Record<string, string>} [options.env] extra environment; a `HEOS_DATA_DIR` here is used as-is
+ *   and left in place, otherwise each server gets a fresh temp data directory that is removed afterwards
  * @param {(context: {port: number, baseUrl: string, status: object}) => Promise<unknown>} [body]
  */
-export async function withServer({ entry = path.join(projectRoot, 'server/index.js'), cwd = projectRoot, port }, body) {
+export async function withServer({ entry = path.join(projectRoot, 'server/index.js'), cwd = projectRoot, port, env = {} }, body) {
+  const ownDataDir = env.HEOS_DATA_DIR ? null : await mkdtemp(path.join(tmpdir(), 'heos-data-'));
   const child = spawn(process.execPath, [entry], {
     cwd,
-    env: { ...process.env, HEOS_MOCK: '1', PORT: String(port) },
+    env: { ...process.env, HEOS_MOCK: '1', PORT: String(port), HEOS_DATA_DIR: ownDataDir, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -62,6 +67,7 @@ export async function withServer({ entry = path.join(projectRoot, 'server/index.
   } finally {
     child.kill('SIGKILL');
     await exited;
+    if (ownDataDir) await rm(ownDataDir, { recursive: true, force: true });
   }
 }
 

@@ -95,3 +95,11 @@ export function artwork(src, alt, className, fallbackSeed) {
   });
   return img;
 }
+
+/** "3 hidden", "Checking 5…" or "3 hidden · checking 5…" under a kid's filtered list. */
+export function listNote(hidden = 0, checking = 0) {
+  const parts = [];
+  if (hidden > 0) parts.push(`${hidden} hidden`);
+  if (checking > 0) parts.push(hidden > 0 ? `checking ${checking}…` : `Checking ${checking}…`);
+  return parts.length ? h('div.listnote', null, parts.join(' · ')) : null;
+}

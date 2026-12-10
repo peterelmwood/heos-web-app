@@ -1,5 +1,10 @@
 /** Runtime configuration, all overridable through the environment. */
 
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
 const bool = (value, fallback = false) => {
   if (value === undefined || value === '') return fallback;
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
@@ -64,6 +69,10 @@ export const config = {
     /** Log a timeline of each announcement, for diagnosing playback on real speakers. */
     debug: bool(process.env.HEOS_ANNOUNCE_DEBUG),
   },
+  /** Where profiles, approvals and the verdict cache are kept. */
+  dataDir: process.env.HEOS_DATA_DIR || path.join(projectRoot, 'data'),
+  /** Explicit-content checker: auto (mock on the simulator, online otherwise) | online | mock | none */
+  contentCheck: (process.env.HEOS_CONTENT_CHECK || 'auto').toLowerCase(),
   /** Optional HEOS account credentials, used to unlock streaming services. */
   account: {
     username: process.env.HEOS_USERNAME || null,
