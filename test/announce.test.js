@@ -19,8 +19,9 @@ import express from 'express';
 import { Announcer } from '../server/announce/announcer.js';
 import { ClipStore } from '../server/announce/clips.js';
 import { Tts, normaliseText, placeholderSpeech } from '../server/announce/tts.js';
-import { encodeWav, parseWav, sniffAudio } from '../server/announce/wav.js';
+import { encodeWav, padWav, parseWav, sniffAudio } from '../server/announce/wav.js';
 import { createAnnounceRouter } from '../server/api/announce.js';
+import { parseMsSetting } from '../server/config.js';
 import { apiErrorHandler } from '../server/api/routes.js';
 import { HeosClient, ADD_CRITERIA, SOURCE_IDS } from '../server/heos/client.js';
 import { MockHeosDevice } from '../server/heos/mock/device.js';
@@ -68,6 +69,188 @@ describe('wav', () => {
     assert.equal(sniffAudio(Buffer.concat([Buffer.from('fLaC'), Buffer.alloc(20)])).kind, 'flac');
     assert.equal(sniffAudio(Buffer.from('<script>alert(1)</script>')), null);
     assert.equal(sniffAudio(Buffer.from('#!/bin/sh\nrm -rf /\n')), null);
+  });
+});
+
+/**
+ * Build a WAV file by hand, for the shapes `encodeWav` does not make.
+ *
+ * @param {object} options
+ * @param {Buffer} options.data the audio bytes
+ * @param {number} [options.formatTag] 1 = PCM, 3 = float, 0xfffe = extensible
+ * @param {number} [options.subFormat] for extensible: the format code in the GUID
+ * @param {Buffer[]} [options.before] whole chunks to put between `fmt ` and `data`
+ * @param {Buffer[]} [options.after] whole chunks to put after `data`
+ * @param {number} [options.declaredSize] what the `data` header claims, if not the truth
+ */
+function rawWav({
+  data,
+  formatTag = 1,
+  subFormat = 1,
+  channels = 1,
+  sampleRate = 1000,
+  bitsPerSample = 16,
+  before = [],
+  after = [],
+  declaredSize = data.length,
+}) {
+  const blockAlign = channels * Math.ceil(bitsPerSample / 8);
+  const extensible = formatTag === 0xfffe;
+  const fmt = Buffer.alloc(extensible ? 40 : 16);
+  fmt.writeUInt16LE(formatTag, 0);
+  fmt.writeUInt16LE(channels, 2);
+  fmt.writeUInt32LE(sampleRate, 4);
+  fmt.writeUInt32LE(sampleRate * blockAlign, 8);
+  fmt.writeUInt16LE(blockAlign, 12);
+  fmt.writeUInt16LE(bitsPerSample, 14);
+  if (extensible) {
+    fmt.writeUInt16LE(22, 16); // cbSize
+    fmt.writeUInt16LE(bitsPerSample, 18); // valid bits
+    fmt.writeUInt32LE(0, 20); // channel mask
+    fmt.writeUInt16LE(subFormat, 24); // first two bytes of the sub-format GUID
+  }
+  const chunk = (id, body, size = body.length) => {
+    const header = Buffer.alloc(8);
+    header.write(id, 0, 'latin1');
+    header.writeUInt32LE(size, 4);
+    return Buffer.concat([header, body, Buffer.alloc(body.length % 2)]);
+  };
+  const body = Buffer.concat([
+    Buffer.from('WAVE'),
+    chunk('fmt ', fmt),
+    ...before,
+    chunk('data', data, declaredSize),
+    ...after,
+  ]);
+  const riff = Buffer.alloc(8);
+  riff.write('RIFF', 0, 'latin1');
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+}
+
+/** A `LIST` chunk with an odd-length body, so its pad byte is exercised too. */
+const listChunk = () => Buffer.concat([Buffer.from('LIST'), Buffer.from([5, 0, 0, 0]), Buffer.from('hello'), Buffer.from([0])]);
+
+/** Locate the `data` chunk body of a WAV the simple way, for assertions. */
+function dataOf(wav) {
+  let offset = 12;
+  while (offset + 8 <= wav.length) {
+    const id = wav.toString('latin1', offset, offset + 4);
+    const size = wav.readUInt32LE(offset + 4);
+    if (id === 'data') return { start: offset + 8, size };
+    offset += 8 + size + (size % 2);
+  }
+  throw new Error('no data chunk');
+}
+
+/** Distinct, non-silent bytes, so "the original is unchanged" means something. */
+const ramp = (length) => Buffer.from(Array.from({ length }, (_, i) => 1 + (i % 120)));
+
+describe('padWav', () => {
+  test('no padding asked for: the very same buffer comes back', () => {
+    const wav = silence(0.5);
+    assert.equal(padWav(wav, { leadMs: 0, tailMs: 0 }), wav);
+    assert.equal(padWav(wav), wav);
+  });
+
+  test('anything that is not a WAV comes back untouched', () => {
+    const html = Buffer.from('<!doctype html><html></html>');
+    const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]);
+    assert.equal(padWav(html, { leadMs: 100, tailMs: 100 }), html);
+    assert.equal(padWav(mp3, { leadMs: 100, tailMs: 100 }), mp3);
+  });
+
+  test('WAVs that are not integer PCM come back untouched', () => {
+    const float = rawWav({ data: ramp(64), formatTag: 3, bitsPerSample: 32 });
+    const adpcm = rawWav({ data: ramp(64), formatTag: 2, bitsPerSample: 4 });
+    const extensibleFloat = rawWav({ data: ramp(64), formatTag: 0xfffe, subFormat: 3, bitsPerSample: 32 });
+    for (const wav of [float, adpcm, extensibleFloat]) assert.equal(padWav(wav, { leadMs: 100, tailMs: 100 }), wav);
+  });
+
+  test('16-bit audio gains silent frames at both ends, and its own samples are untouched', () => {
+    const audio = ramp(400); // 200 frames at 1 kHz = 200 ms
+    const wav = rawWav({ data: audio });
+    const original = Buffer.from(wav);
+    const out = padWav(wav, { leadMs: 100, tailMs: 250 });
+
+    assert.notEqual(out, wav);
+    assert.deepEqual(wav, original, 'the input is not modified');
+    const info = parseWav(out);
+    assert.equal(info.dataBytes, 400 + 200 + 500);
+    assert.equal(info.durationMs, 200 + 100 + 250);
+    assert.equal(out.readUInt32LE(4), out.length - 8);
+
+    const { start, size } = dataOf(out);
+    assert.equal(size, 1100);
+    assert.ok(out.subarray(start, start + 200).every((byte) => byte === 0), 'lead is silent');
+    assert.deepEqual(out.subarray(start + 200, start + 600), audio, 'original samples follow, unchanged');
+    assert.ok(out.subarray(start + 600, start + 1100).every((byte) => byte === 0), 'tail is silent');
+  });
+
+  test('8-bit silence is the mid-point, not zero', () => {
+    const out = padWav(rawWav({ data: ramp(100), bitsPerSample: 8 }), { leadMs: 10, tailMs: 20 });
+    const { start, size } = dataOf(out);
+    assert.equal(size, 10 + 100 + 20);
+    assert.ok(out.subarray(start, start + 10).every((byte) => byte === 0x80));
+    assert.ok(out.subarray(start + 110, start + 130).every((byte) => byte === 0x80));
+  });
+
+  test('24-bit silence is zero, in whole 3-byte samples', () => {
+    const out = padWav(rawWav({ data: ramp(300), bitsPerSample: 24 }), { leadMs: 10, tailMs: 10 });
+    const { start, size } = dataOf(out);
+    assert.equal(size, 30 + 300 + 30);
+    assert.ok(out.subarray(start, start + 30).every((byte) => byte === 0));
+    assert.equal(parseWav(out).durationMs, 100 + 20);
+  });
+
+  test('stereo silence is added in whole frames, so channels stay aligned', () => {
+    const out = padWav(rawWav({ data: ramp(400), channels: 2 }), { leadMs: 25, tailMs: 25 });
+    const { size } = dataOf(out);
+    assert.equal(size, 25 * 4 + 400 + 25 * 4);
+    assert.equal(size % 4, 0);
+  });
+
+  test('extensible PCM is padded like plain PCM', () => {
+    const out = padWav(rawWav({ data: ramp(200), formatTag: 0xfffe, subFormat: 1 }), { leadMs: 50, tailMs: 50 });
+    assert.equal(parseWav(out).durationMs, 100 + 100);
+  });
+
+  test('metadata chunks before and after the audio are kept byte for byte', () => {
+    const audio = ramp(200);
+    const wav = rawWav({ data: audio, before: [listChunk()], after: [listChunk()] });
+    const out = padWav(wav, { leadMs: 50, tailMs: 50 });
+
+    const { start, size } = dataOf(out);
+    assert.equal(size, 100 + 200 + 100);
+    const fmtAndList = dataOf(wav).start - 8;
+    assert.deepEqual(out.subarray(12, fmtAndList), wav.subarray(12, fmtAndList), 'everything before data');
+    assert.deepEqual(out.subarray(start + size), listChunk(), 'the chunk after data');
+    assert.equal(out.readUInt32LE(4), out.length - 8);
+  });
+
+  test('a streamed header with no data size gets the real size', () => {
+    for (const declaredSize of [0, 0xffffffff]) {
+      const out = padWav(rawWav({ data: ramp(200), declaredSize }), { leadMs: 50, tailMs: 50 });
+      assert.equal(dataOf(out).size, 100 + 200 + 100);
+      assert.equal(parseWav(out).durationMs, 200);
+      assert.equal(out.readUInt32LE(4), out.length - 8);
+    }
+  });
+
+  test('an odd-sized result gets its pad byte, and a following chunk stays aligned', () => {
+    // 8-bit mono at 1 kHz: one byte per millisecond.
+    const odd = padWav(rawWav({ data: ramp(2), bitsPerSample: 8 }), { leadMs: 1, tailMs: 0 });
+    assert.equal(dataOf(odd).size, 3);
+    assert.equal(odd.length % 2, 0);
+    assert.equal(odd.readUInt32LE(4), odd.length - 8);
+
+    // An odd original followed by a chunk: its old pad byte is dropped, not kept as audio.
+    const wav = rawWav({ data: ramp(3), bitsPerSample: 8, after: [listChunk()] });
+    const even = padWav(wav, { leadMs: 1, tailMs: 0 });
+    const { start, size } = dataOf(even);
+    assert.equal(size, 4);
+    assert.deepEqual(even.subarray(start + 1, start + 4), ramp(3));
+    assert.deepEqual(even.subarray(start + 4), listChunk());
   });
 });
 
@@ -169,7 +352,7 @@ describe('speech', () => {
  * A simulator, a client connected to it, and an Announcer whose clips are
  * served by the real router on a real port.
  */
-async function harness({ tts, timings, baseUrl, device: deviceOptions } = {}) {
+async function harness({ tts, timings, baseUrl, limits, log, device: deviceOptions } = {}) {
   const device = new MockHeosDevice({ tickMs: 40, ...deviceOptions });
   const { host, port } = await device.start();
   const client = new HeosClient({ host, port });
@@ -193,7 +376,12 @@ async function harness({ tts, timings, baseUrl, device: deviceOptions } = {}) {
     tts: tts ?? new Tts({ preference: 'tone' }),
     getBaseUrl: () => baseUrl ?? origin,
     isSimulated: () => true,
-    timings: { stopConfirmMs: 120, endGraceMs: 600, startTimeoutMs: 1500, ...timings },
+    limits,
+    log,
+    // Padding is off unless a test asks for it: the timing tests below are
+    // about waiting and restoring, and should not each sit through 1.75 s of
+    // silence. The padding tests switch it on and assert on it deliberately.
+    timings: { stopConfirmMs: 120, endGraceMs: 600, startTimeoutMs: 1500, leadMs: 0, tailMs: 0, ...timings },
   });
   app.use(express.json());
   app.use('/api/announce', createAnnounceRouter(announcer, clips));
@@ -469,7 +657,9 @@ describe('announcer', () => {
     assert.equal(now.volume, 20, 'levels are still put back');
   });
 
-  test('recorded and uploaded audio is played as-is', async () => {
+  test('recorded and uploaded audio is played as sent when padding is off', async () => {
+    // This harness pads nothing (see `harness`), so the clip is exactly the
+    // upload; "announcement padding" below covers the padded case.
     const pid = h.pid('Patio');
     await h.announcer.announceAudio({ buffer: silence(0.5), label: 'Voice message', pids: [pid], volume: 35 });
     assert.equal(h.announcer.current.kind, 'audio');
@@ -521,6 +711,270 @@ describe('announcer', () => {
 
     h.clips.remove(clip.name);
     assert.equal((await fetch(url)).status, 404, 'a removed clip is gone');
+  });
+});
+
+// ------------------------------------------------------- silence padding
+
+/** The clip most recently stored, and its bytes as the speaker would get them. */
+async function latestClip(h) {
+  const clip = [...h.clips.clips.values()].at(-1);
+  const response = await fetch(`${h.origin}/api/announce/clips/${clip.name}`);
+  assert.equal(response.status, 200);
+  return { clip, bytes: Buffer.from(await response.arrayBuffer()) };
+}
+
+/** How many bytes of a WAV's audio `ms` milliseconds of it take up. */
+function bytesFor(wav, ms) {
+  const info = parseWav(wav);
+  return Math.round((info.sampleRate * ms) / 1000) * info.channels * (info.bitsPerSample / 8);
+}
+
+describe('announcement padding', () => {
+  const LEAD = 200;
+  const TAIL = 300;
+  let h;
+  before(async () => {
+    h = await harness({ timings: { leadMs: LEAD, tailMs: TAIL } });
+  });
+  after(() => h.close());
+
+  test('a spoken announcement is padded, and its length and timers include the silence', async () => {
+    const pid = h.pid('Kitchen');
+    const bare = parseWav(placeholderSpeech('Hello there')).durationMs;
+
+    const started = Date.now();
+    await h.announcer.announceText({ text: 'Hello there', pids: [pid], volume: 26 });
+    assert.ok(Math.abs(h.announcer.current.durationMs - (bare + LEAD + TAIL)) <= 1, `got ${h.announcer.current.durationMs}ms`);
+    await h.announcer.finished;
+    const elapsed = Date.now() - started;
+
+    assert.equal(h.announcer.current.phase, 'done');
+    assert.ok(elapsed >= h.announcer.current.durationMs, `restored after ${elapsed}ms, before the padded clip could finish`);
+  });
+
+  test('both ends of every clip a speaker fetches are silent, announcement after announcement', async () => {
+    const pid = h.pid('Living Room');
+    for (const text of ['Hello there', 'Hello again']) {
+      const result = await h.announce({ text, pids: [pid], volume: 26 });
+      assert.equal(result.phase, 'done');
+
+      const { bytes } = await latestClip(h);
+      const { start, size } = dataOf(bytes);
+      const lead = bytesFor(bytes, LEAD);
+      const tail = bytesFor(bytes, TAIL);
+      assert.ok(bytes.subarray(start, start + lead).every((byte) => byte === 0), 'the start is silent');
+      assert.ok(bytes.subarray(start + size - tail, start + size).every((byte) => byte === 0), 'the end is silent');
+      assert.ok(bytes.subarray(start + lead, start + size - tail).some((byte) => byte !== 0), 'the speech is in between');
+    }
+  });
+
+  test('a recorded or uploaded WAV is padded the same way, its own audio untouched', async () => {
+    const audio = ramp(1000); // 16-bit mono at 1 kHz: 500 ms
+    await h.announcer.announceAudio({ buffer: rawWav({ data: audio }), label: 'Voice message', pids: [h.pid('Patio')], volume: 35 });
+    assert.equal(h.announcer.current.durationMs, 500 + LEAD + TAIL);
+
+    const { bytes } = await latestClip(h);
+    const { start } = dataOf(bytes);
+    const lead = bytesFor(bytes, LEAD);
+    assert.deepEqual(bytes.subarray(start + lead, start + lead + audio.length), audio);
+    await h.announcer.finished;
+    assert.equal(h.announcer.current.phase, 'done');
+  });
+
+  test('formats that cannot be padded are played exactly as sent', async () => {
+    const pid = h.pid('Patio');
+    const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(48_000)]);
+    const float = rawWav({ data: ramp(4000), formatTag: 3, bitsPerSample: 32 });
+
+    for (const [buffer, durationMs] of [
+      [mp3, null],
+      [float, 1000],
+    ]) {
+      await h.announcer.announceAudio({ buffer, pids: [pid], volume: 30, resume: false });
+      assert.equal(h.announcer.current.durationMs, durationMs);
+      const { clip, bytes } = await latestClip(h);
+      assert.equal(clip.bytes, buffer.length);
+      assert.deepEqual(bytes, buffer);
+      await h.announcer.cancel();
+    }
+  });
+});
+
+describe('announcement padding limits and defaults', () => {
+  test('an upload at the size limit is still accepted, even though padding makes it larger', async () => {
+    const wav = silence(0.25);
+    const h = await harness({ limits: { maxAudioBytes: wav.length }, timings: { leadMs: 200, tailMs: 300 } });
+    try {
+      await h.announcer.announceAudio({ buffer: wav, pids: [h.pid('Kitchen')], volume: 30 });
+      const { clip } = await latestClip(h);
+      assert.ok(clip.bytes > wav.length, 'the stored clip is padded');
+      await h.announcer.finished;
+      assert.equal(h.announcer.current.phase, 'done');
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('cancelling during the lead silence restores the room at once', async () => {
+    const h = await harness({ timings: { leadMs: 1500, tailMs: 0 } });
+    try {
+      const pid = h.pid('Living Room');
+      await startMusic(h, 'Living Room', { volume: 22 });
+      await h.announcer.announceText({ text: 'Hello there', pids: [pid], volume: 60 });
+      await until(() => h.announcer.current.targets[0].status === 'playing', { message: 'the clip to start' });
+
+      const started = Date.now();
+      const result = await h.announcer.cancel();
+      assert.equal(result.phase, 'cancelled');
+      assert.ok(Date.now() - started < 1000, 'cancel should not wait out the silence');
+      assert.equal((await h.client.getPlayerState(pid)).volume, 22);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('with padding set to zero, the clip is exactly what was sent', async () => {
+    const h = await harness({ timings: { leadMs: 0, tailMs: 0 } });
+    try {
+      const wav = rawWav({ data: ramp(500) });
+      await h.announcer.announceAudio({ buffer: wav, pids: [h.pid('Kitchen')], volume: 30 });
+      assert.deepEqual((await latestClip(h)).bytes, wav);
+      await h.announcer.finished;
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('out of the box, clips get 750 ms of silence before and 1000 ms after', async () => {
+    // Just enough of a HEOS connection to get as far as preparing the clip.
+    const client = {
+      getPlayers: async () => [{ pid: 1, name: 'Den' }],
+      getGroups: async () => [],
+      getPlayerState: async () => {
+        throw new Error('not connected');
+      },
+    };
+    const clips = new ClipStore();
+    const announcer = new Announcer({
+      manager: Object.assign(new EventEmitter(), { require: () => client }),
+      clips,
+      tts: new Tts({ preference: 'tone' }),
+      getBaseUrl: () => 'http://127.0.0.1:3000',
+      isSimulated: () => true,
+    });
+    try {
+      assert.equal(announcer.timings.leadMs, 750);
+      assert.equal(announcer.timings.tailMs, 1000);
+      const bare = parseWav(placeholderSpeech('Hello there')).durationMs;
+      const started = await announcer.announceText({ text: 'Hello there', pids: [1] });
+      assert.ok(Math.abs(started.durationMs - (bare + 1750)) <= 1, `got ${started.durationMs}ms`);
+      await announcer.finished;
+    } finally {
+      await clips.dispose();
+    }
+  });
+});
+
+describe('announcement settings', () => {
+  /** Run `fn` with console.warn captured. */
+  const capturingWarnings = (fn) => {
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      return { result: fn(), warnings };
+    } finally {
+      console.warn = original;
+    }
+  };
+
+  test('unset means "use the default", quietly', () => {
+    for (const raw of [undefined, '']) {
+      const { result, warnings } = capturingWarnings(() => parseMsSetting(raw, 'HEOS_ANNOUNCE_LEAD_MS'));
+      assert.equal(result, undefined);
+      assert.deepEqual(warnings, []);
+    }
+  });
+
+  test('whole milliseconds from 0 to 10 000 are accepted', () => {
+    for (const [raw, expected] of [
+      ['0', 0],
+      [' 750 ', 750],
+      ['10000', 10_000],
+    ]) {
+      const { result, warnings } = capturingWarnings(() => parseMsSetting(raw, 'HEOS_ANNOUNCE_TAIL_MS'));
+      assert.equal(result, expected);
+      assert.deepEqual(warnings, []);
+    }
+  });
+
+  test('anything else is ignored with a warning that names the setting', () => {
+    for (const raw of ['-5', '1.5', 'abc', '20000', '1e3']) {
+      const { result, warnings } = capturingWarnings(() => parseMsSetting(raw, 'HEOS_ANNOUNCE_LEAD_MS'));
+      assert.equal(result, undefined, `${raw} should be ignored`);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /HEOS_ANNOUNCE_LEAD_MS/);
+    }
+  });
+});
+
+describe('announcement diagnostics', () => {
+  const LINE = /^\[announce\] [0-9a-f]{8} \+\d+ms (-?\d+|-) \w+/;
+
+  test('a timeline of each room is logged, without the message', async () => {
+    const lines = [];
+    const h = await harness({ log: (line) => lines.push(line) });
+    try {
+      const pid = h.pid('Kitchen');
+      const result = await h.announce({ text: 'Secret dinner plans', pids: [pid], volume: 40 });
+      assert.equal(result.phase, 'done');
+
+      for (const line of lines) assert.match(line, LINE);
+      const has = (pattern) => lines.some((line) => pattern.test(line));
+      assert.ok(has(/ - clip kind=speech format=wav durationMs=\d+ padded=no leadMs=0 tailMs=0$/), lines.join('\n'));
+      assert.ok(has(new RegExp(` ${pid} play url=[0-9a-f-]+\\.wav$`)), 'the play request');
+      assert.ok(has(new RegExp(` ${pid} state state=play$`)), 'the speaker reporting play');
+      assert.ok(has(new RegExp(` ${pid} outcome outcome=ended$`)), 'how the wait ended');
+      assert.ok(has(new RegExp(` ${pid} restore action=volume level=\\d+$`)), 'the restore');
+      assert.ok(has(/ - phase phase=done$/), 'the final phase');
+      assert.ok(!lines.some((line) => /secret|dinner|plans/i.test(line)), 'the message itself is never logged');
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a cancelled announcement logs how it ended and that the clip was stopped', async () => {
+    const lines = [];
+    const h = await harness({ log: (line) => lines.push(line) });
+    try {
+      const pid = h.pid('Living Room');
+      await startMusic(h, 'Living Room', { volume: 22 });
+      await h.announcer.announceText({ text: 'word '.repeat(40), pids: [pid], volume: 60 });
+      await until(() => h.announcer.current.targets[0].status === 'playing', { message: 'the clip to start' });
+      await h.announcer.cancel();
+
+      assert.ok(lines.some((line) => line.endsWith(` ${pid} outcome outcome=cancelled`)), lines.join('\n'));
+      assert.ok(lines.some((line) => line.endsWith(` ${pid} restore action=stop`)));
+      assert.ok(lines.some((line) => line.endsWith(' - phase phase=cancelled')));
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('without a logger, nothing is logged', async () => {
+    const h = await harness();
+    const logged = [];
+    const original = console.log;
+    console.log = (...args) => logged.push(args.join(' '));
+    try {
+      const result = await h.announce({ pids: [h.pid('Patio')], volume: 30 });
+      assert.equal(result.phase, 'done');
+    } finally {
+      console.log = original;
+      await h.close();
+    }
+    assert.deepEqual(logged.filter((line) => line.includes('[announce]')), []);
   });
 });
 

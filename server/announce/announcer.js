@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 import { normaliseText } from './tts.js';
-import { sniffAudio } from './wav.js';
+import { padWav, sniffAudio } from './wav.js';
 
 /** HEOS firmware rejects stream URLs longer than this. */
 const MAX_URL_LENGTH = 255;
@@ -41,6 +41,18 @@ const DEFAULT_TIMINGS = {
   stopConfirmMs: 700,
   /** Keep a clip around briefly after use in case a speaker is still reading it. */
   clipLingerMs: 60_000,
+  /**
+   * Silence put before a WAV clip's audio. Some receivers (a Denon AVR-S970H,
+   * for one) take a moment to become audible when a stream starts, more so
+   * coming out of mute, and the first words would fall into that gap.
+   */
+  leadMs: 750,
+  /**
+   * Silence put after a WAV clip's audio. The same receivers still hold the
+   * last of a stream when they report it stopped, and either lose it to the
+   * restore or play it at the start of the next stream.
+   */
+  tailMs: 1000,
 };
 
 const fail = (message, statusCode) => Object.assign(new Error(message), { statusCode });
@@ -55,8 +67,10 @@ export class Announcer extends EventEmitter {
    * @param {() => boolean} [deps.isSimulated] true while talking to the simulator
    * @param {object} [deps.limits]
    * @param {Partial<typeof DEFAULT_TIMINGS>} [deps.timings]
+   * @param {((line: string) => void) | null} [deps.log] where to write a timeline of each
+   *   announcement, for diagnosing real speakers; none by default
    */
-  constructor({ manager, clips, tts, getBaseUrl, isSimulated = () => false, limits = {}, timings = {} }) {
+  constructor({ manager, clips, tts, getBaseUrl, isSimulated = () => false, limits = {}, timings = {}, log = null }) {
     super();
     this.manager = manager;
     this.clips = clips;
@@ -65,6 +79,7 @@ export class Announcer extends EventEmitter {
     this.isSimulated = isSimulated;
     this.limits = { maxTextLength: 500, maxAudioBytes: 10 * 1024 * 1024, ...limits };
     this.timings = { ...DEFAULT_TIMINGS, ...timings };
+    this.log = typeof log === 'function' ? log : null;
     /** The announcement in flight, or the most recent one. */
     this.current = null;
     this.busy = false;
@@ -99,9 +114,9 @@ export class Announcer extends EventEmitter {
       pids,
       volume,
       resume,
-      prepare: async () => {
+      prepare: async (state) => {
         const audio = await this.tts.synthesize(clean, { allowPlaceholder });
-        return this.clips.add(audio, sniffAudio(audio));
+        return this.#prepareClip(state, audio, sniffAudio(audio));
       },
     });
   }
@@ -119,7 +134,8 @@ export class Announcer extends EventEmitter {
       pids,
       volume,
       resume,
-      prepare: () => this.clips.add(buffer, format),
+      // The size limit above applies to what was sent, not to the padded clip.
+      prepare: (state) => this.#prepareClip(state, buffer, format),
     });
   }
 
@@ -132,6 +148,52 @@ export class Announcer extends EventEmitter {
   }
 
   // ---------------------------------------------------------------- set-up
+
+  /**
+   * Store a clip for the speakers to fetch, with silence around a WAV's audio
+   * (see `leadMs` and `tailMs`). The stored clip's length then includes the
+   * silence, so every timer that goes by it allows for it.
+   */
+  async #prepareClip(state, buffer, format) {
+    const { leadMs, tailMs } = this.timings;
+    const audio = format.kind === 'wav' ? padWav(buffer, { leadMs, tailMs }) : buffer;
+    const clip = await this.clips.add(audio, format);
+    this.#trace(state, null, 'clip', {
+      kind: state.kind,
+      format: format.kind,
+      durationMs: clip.durationMs ?? 'unknown',
+      padded: audio === buffer ? 'no' : 'yes',
+      leadMs,
+      tailMs,
+    });
+    return clip;
+  }
+
+  /**
+   * Write one line of an announcement's timeline, when diagnostics are on.
+   *
+   * Never pass the announcement's text or label: what people announce is
+   * nobody else's business, and these lines end up in the system journal.
+   *
+   * @param {{id: string, startedAt: number}} state
+   * @param {number|null} pid the room, or null for the announcement as a whole
+   * @param {string} event
+   * @param {Record<string, string|number>} [fields]
+   */
+  #trace(state, pid, event, fields = {}) {
+    if (!this.log) return;
+    const parts = [`[announce] ${state.id.slice(0, 8)} +${Date.now() - state.startedAt}ms ${pid ?? '-'} ${event}`];
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      const text = String(value);
+      parts.push(`${key}=${/[\s"]/.test(text) ? JSON.stringify(text) : text}`);
+    }
+    try {
+      this.log(parts.join(' '));
+    } catch {
+      /* diagnostics must never break an announcement */
+    }
+  }
 
   async #announce({ kind, text, pids, volume, resume = true, prepare }) {
     const wanted = [...new Set((Array.isArray(pids) ? pids : []).map(Number))];
@@ -167,7 +229,7 @@ export class Announcer extends EventEmitter {
       };
       this.#publish(state);
 
-      const clip = await prepare();
+      const clip = await prepare(state);
       const url = `${this.getBaseUrl()}/api/announce/clips/${clip.name}`;
       if (url.length > MAX_URL_LENGTH) {
         this.clips.remove(clip.name);
@@ -183,6 +245,7 @@ export class Announcer extends EventEmitter {
           state.error = err.message;
         })
         .finally(() => {
+          this.#trace(state, null, 'phase', { phase: state.phase });
           this.busy = false;
           this.abort = null;
           this.clips.remove(clip.name, this.timings.clipLingerMs);
@@ -279,6 +342,7 @@ export class Announcer extends EventEmitter {
     }
 
     state.phase = 'playing';
+    this.#trace(state, null, 'phase', { phase: state.phase });
     this.#publish(state);
 
     // 3. Play and wait, each output independently so one slow or broken
@@ -289,10 +353,13 @@ export class Announcer extends EventEmitter {
         if (signal.aborted) {
           target.status = 'cancelled';
           target.outcome = 'skipped';
+          this.#trace(state, target.pid, 'outcome', { outcome: target.outcome });
           return;
         }
-        const ended = this.#waitForEnd(client, target.pid, clip, signal);
+        const trace = (event, fields) => this.#trace(state, target.pid, event, fields);
+        const ended = this.#waitForEnd(client, target.pid, clip, signal, trace);
         try {
+          trace('play', { url: clip.name });
           await client.playUrl(target.pid, url);
           target.status = 'playing';
           this.#publish(state);
@@ -301,11 +368,13 @@ export class Announcer extends EventEmitter {
           target.status = 'failed';
           target.error = err.message;
           target.outcome = 'error';
+          trace('outcome', { outcome: target.outcome });
           this.#publish(state);
           return;
         }
         const { outcome, detail } = await ended.promise;
         target.outcome = outcome;
+        trace('outcome', { outcome });
         if (outcome === 'error') {
           target.status = 'failed';
           target.error = detail || 'The speaker could not play the announcement';
@@ -318,8 +387,14 @@ export class Announcer extends EventEmitter {
 
     // 4. Restore.
     state.phase = 'restoring';
+    this.#trace(state, null, 'phase', { phase: state.phase });
     this.#publish(state);
-    await Promise.all(state.targets.filter((target) => target.snapshot).map((target) => this.#restore(client, state, target)));
+    const traceRestore = (pid, action, fields) => this.#trace(state, pid, 'restore', { action, ...fields });
+    await Promise.all(
+      state.targets
+        .filter((target) => target.snapshot)
+        .map((target) => this.#restore(client, state, target, traceRestore)),
+    );
 
     if (signal.aborted) state.phase = 'cancelled';
     else if (state.targets.every((target) => target.status === 'failed')) {
@@ -352,13 +427,14 @@ export class Announcer extends EventEmitter {
    * there is no evidence of playback after a while we ask the player outright,
    * and once playing, the clip's own length plus a grace period is the limit.
    */
-  #waitForEnd(client, pid, clip, signal) {
+  #waitForEnd(client, pid, clip, signal, trace = () => {}) {
     let settle;
     const promise = new Promise((resolve) => {
       settle = resolve;
     });
     let switched = false;
     let playing = false;
+    let progressTraced = false;
     let done = false;
     let startTimer = null;
     let endTimer = null;
@@ -400,6 +476,7 @@ export class Announcer extends EventEmitter {
       if (done || Number(event.pid) !== pid) return;
       switch (event.type) {
         case 'player_state_changed':
+          trace('state', { state: event.state });
           if (event.state === 'play') {
             markPlaying();
             clearTimeout(confirmTimer);
@@ -410,9 +487,15 @@ export class Announcer extends EventEmitter {
           // dropped while the clip is still being fetched: not an ending.
           break;
         case 'player_now_playing_progress':
-          if (switched) markPlaying();
+          if (switched) {
+            // Only the first: a tick a second would bury everything else.
+            if (!progressTraced) trace('progress', { cur: event.cur_pos, duration: event.duration });
+            progressTraced = true;
+            markPlaying();
+          }
           break;
         case 'player_now_playing_changed':
+          trace('now_playing');
           if (!switched) {
             switched = true;
             break;
@@ -427,6 +510,7 @@ export class Announcer extends EventEmitter {
             .catch(() => {});
           break;
         case 'player_playback_error':
+          trace('playback_error', { error: typeof event.error === 'string' ? event.error : undefined });
           finish('error', typeof event.error === 'string' ? event.error : null);
           break;
         default:
@@ -459,7 +543,7 @@ export class Announcer extends EventEmitter {
   }
 
   /** Put one output back: levels first so resumed music is never too loud. */
-  async #restore(client, state, target) {
+  async #restore(client, state, target, trace = () => {}) {
     const before = target.snapshot;
     const quiet = (action) => action.catch(() => {});
 
@@ -467,13 +551,18 @@ export class Announcer extends EventEmitter {
     // clip may still be sounding. Silence it before anything is put back, or it
     // would carry on at the restored volume after being reported finished.
     if (target.outcome === 'cancelled' || target.outcome === 'timeout') {
+      trace(target.pid, 'stop');
       await quiet(client.setPlayState(target.pid, 'stop'));
     }
 
     if (state.volume !== null) {
       for (const { pid, volume, muted } of target.levels) {
+        trace(pid, 'volume', { level: volume });
         await quiet(client.setVolume(pid, volume));
-        if (muted) await quiet(client.setMute(pid, true));
+        if (muted) {
+          trace(pid, 'mute');
+          await quiet(client.setMute(pid, true));
+        }
       }
     }
 
@@ -496,6 +585,7 @@ export class Announcer extends EventEmitter {
     };
 
     if (before.state === 'play') {
+      trace(target.pid, 'replay');
       await quiet(replay());
     } else if (now.type === 'song' && now.qid) {
       // The room was paused or stopped on a queue track. Re-select it so the
@@ -503,6 +593,7 @@ export class Announcer extends EventEmitter {
       // pressing play resumes the music. HEOS cannot cue a track without
       // playing it, so this happens under mute.
       const leader = target.levels.find((entry) => entry.pid === target.pid);
+      trace(target.pid, 'cue');
       await quiet(client.setMute(target.pid, true));
       await quiet(client.playQueueItem(target.pid, now.qid));
       await quiet(client.setPlayState(target.pid, before.state === 'pause' ? 'pause' : 'stop'));
