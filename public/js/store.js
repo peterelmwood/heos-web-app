@@ -8,6 +8,7 @@
 import { api } from './api.js';
 
 const TARGET_KEY = 'heos.targetPid';
+const PROFILE_KEY = 'heos.profileId';
 
 class Emitter {
   constructor() {
@@ -45,6 +46,11 @@ export const state = {
   queue: { pid: null, items: [], total: 0 },
   /** pid → {position, duration} from `player_now_playing_progress`. */
   progress: new Map(),
+  profiles: [],
+  /** The active profile's id; null is the adult default. Sent as a header on every request. */
+  profileId: localStorage.getItem(PROFILE_KEY) || null,
+  /** Bumped on every profile switch; a response fetched under an older epoch is discarded. */
+  profileEpoch: 0,
   tab: 'music',
   /** The announcement in flight, or the last one, as the server reports it. */
   announcement: null,
@@ -62,6 +68,88 @@ export function groupOf(pid) {
 export function controlPid(pid) {
   const group = groupOf(pid);
   return group ? group.leader ?? group.players[0].pid : Number(pid);
+}
+
+api.setProfile(state.profileId);
+
+export const currentProfile = () => state.profiles.find((profile) => profile.id === state.profileId) ?? null;
+export const isKidProfile = () => currentProfile()?.kind === 'kid';
+
+/** Bump the epoch and tell the views to reset and reload. */
+function profileChanged() {
+  state.profileEpoch += 1;
+  store.emit('profile', currentProfile());
+}
+
+/** Switch who is listening (null for none). Views reset and reload on `'profile'`. */
+export function setProfile(id) {
+  state.profileId = id || null;
+  if (state.profileId) localStorage.setItem(PROFILE_KEY, state.profileId);
+  else localStorage.removeItem(PROFILE_KEY);
+  api.setProfile(state.profileId);
+  profileChanged();
+}
+
+/** After a failed profile fetch, try again after these delays, then give up until the WebSocket reconnects. */
+const PROFILE_RETRY_MS = [5_000, 15_000, 60_000];
+let profileRetry = { timer: null, attempt: 0, failed: false };
+let profileLoads = 0;
+
+/** True when the last profile fetch failed, so the list (and the chip) may be out of date. */
+export const profilesStale = () => profileRetry.failed;
+
+function scheduleProfileRetry() {
+  profileRetry.failed = true;
+  if (profileRetry.timer !== null || profileRetry.attempt >= PROFILE_RETRY_MS.length) return;
+  const delay = PROFILE_RETRY_MS[profileRetry.attempt];
+  profileRetry.attempt += 1;
+  profileRetry.timer = setTimeout(() => {
+    profileRetry.timer = null;
+    void loadProfiles();
+  }, delay);
+}
+
+function clearProfileRetry() {
+  clearTimeout(profileRetry.timer);
+  profileRetry = { timer: null, attempt: 0, failed: false };
+}
+
+/**
+ * Fetch the profile list. Never rejects and never blocks the app.
+ *
+ * A failed fetch keeps the remembered profile id (and so keeps sending
+ * `X-Heos-Profile`: the server decides who is a kid) and retries on a short
+ * backoff; the id is cleared only when a successful fetch shows it is gone.
+ * When a fetch changes the active profile's id or whether it is a kid (it was
+ * removed, an adult tapped "Make kid", or the first fetch after a failed boot
+ * shows it is a kid), the epoch is bumped and `'profile'` is emitted, exactly
+ * as `setProfile` does, so the views reset.
+ */
+export async function loadProfiles() {
+  const load = ++profileLoads;
+  let profiles;
+  try {
+    ({ profiles } = await api.profiles());
+  } catch {
+    if (load === profileLoads) scheduleProfileRetry();
+    store.emit('profiles', state.profiles);
+    return state.profiles;
+  }
+  // An older fetch finishing late must not overwrite a newer answer.
+  if (load !== profileLoads) return state.profiles;
+  clearProfileRetry();
+
+  const beforeId = state.profileId;
+  const wasKid = isKidProfile();
+  state.profiles = profiles;
+  if (state.profileId && !currentProfile()) {
+    state.profileId = null;
+    localStorage.removeItem(PROFILE_KEY);
+    api.setProfile(null);
+  }
+  store.emit('profiles', state.profiles);
+  if (state.profileId !== beforeId || isKidProfile() !== wasKid) profileChanged();
+  return state.profiles;
 }
 
 export function setTab(tab) {
@@ -124,7 +212,9 @@ export async function refreshPlayers() {
 }
 
 export async function refreshSources(refresh = false) {
+  const epoch = state.profileEpoch;
   const { sources } = await api.sources(refresh);
+  if (epoch !== state.profileEpoch) return state.sources;
   state.sources = sources;
   store.emit('sources', sources);
   return sources;
@@ -132,8 +222,16 @@ export async function refreshSources(refresh = false) {
 
 export async function refreshQueue(pid = state.targetPid) {
   if (!pid) return state.queue;
+  const epoch = state.profileEpoch;
   const queue = await api.queue(pid, { count: 300 });
-  state.queue = { pid: Number(pid), items: queue.items, total: queue.total ?? queue.items.length };
+  if (epoch !== state.profileEpoch) return state.queue;
+  state.queue = {
+    pid: Number(pid),
+    items: queue.items,
+    total: queue.total ?? queue.items.length,
+    hidden: queue.hidden ?? 0,
+    checking: queue.checking ?? 0,
+  };
   store.emit('queue', state.queue);
   return state.queue;
 }

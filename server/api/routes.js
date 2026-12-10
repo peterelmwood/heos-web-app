@@ -10,6 +10,9 @@ import { Router } from 'express';
 import { manager } from '../heos/manager.js';
 import { renderArt } from './art.js';
 import { ADD_CRITERIA, SOURCE_IDS } from '../heos/protocol.js';
+import { content } from '../content/index.js';
+import { isKid } from './profiles.js';
+import { KID_PLAY_WAIT_MS, checkWithin, playForKid, presentList } from './kids.js';
 
 const asInt = (value, fallback) => {
   const parsed = Number.parseInt(value, 10);
@@ -31,6 +34,22 @@ const requirePid = (value) => {
   }
   return pid;
 };
+
+/** How long a kid's Play waits for catalogue checks; `HEOS_KID_PLAY_WAIT_MS` shortens it for tests. */
+const kidPlayWaitMs = () => {
+  const override = Number.parseInt(process.env.HEOS_KID_PLAY_WAIT_MS, 10);
+  return Number.isFinite(override) && override >= 0 ? override : KID_PLAY_WAIT_MS;
+};
+
+/** A kid may only jump to a queue entry that is allowed; anything unknown or unrated is refused. */
+async function requireKidQueueItem(client, pid, qid) {
+  const { items } = await client.getQueue(pid, { start: 0, count: 1000 });
+  const item = items.find((entry) => entry.qid === qid);
+  if (item) await checkWithin(content, [item], kidPlayWaitMs());
+  if (!item || content.kidStatus(item) !== 'allowed') {
+    throw Object.assign(new Error('Not available on this profile'), { statusCode: 403 });
+  }
+}
 
 /** Wrap an async handler so rejections reach the error middleware. */
 const route = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -149,11 +168,15 @@ export function createApiRouter() {
       start: asInt(req.query.start, 0),
       count: asInt(req.query.count, 200),
     });
-    res.json(queue);
+    res.json(presentList(queue, { kid: isKid(req), content }));
   }));
 
   router.post('/players/:pid/queue/play', route(async (req, res) => {
-    await manager.require().playQueueItem(requirePid(req.params.pid), asInt(req.body?.qid));
+    const pid = requirePid(req.params.pid);
+    const qid = asInt(req.body?.qid);
+    const client = manager.require();
+    if (isKid(req)) await requireKidQueueItem(client, pid, qid);
+    await client.playQueueItem(pid, qid);
     res.json({ ok: true });
   }));
 
@@ -201,7 +224,7 @@ export function createApiRouter() {
       start: asInt(req.query.start, 0),
       count: asInt(req.query.count, 100),
     });
-    res.json(result);
+    res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 
   router.get('/search-criteria', route(async (req, res) => {
@@ -221,7 +244,7 @@ export function createApiRouter() {
     const result = scid
       ? await client.search({ sid, query: q, scid, start, count: asInt(req.query.count, 50) })
       : await client.searchAll({ sid, query: q, start, count: asInt(req.query.count, 25) });
-    res.json(result);
+    res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 
   /** The action-sheet endpoint: Play Now / Play Next / Add to End / Replace. */
@@ -232,6 +255,11 @@ export function createApiRouter() {
       return;
     }
     const client = manager.require();
+
+    if (isKid(req)) {
+      res.json(await playForKid({ client, content, body: req.body, waitMs: kidPlayWaitMs() }));
+      return;
+    }
 
     if (input) {
       await client.playInput({ pid, input, sourcePid: cid || undefined });
@@ -252,6 +280,10 @@ export function createApiRouter() {
     const { pid, url } = req.body ?? {};
     if (!pid || !url) {
       res.status(400).json({ error: 'pid and url are required' });
+      return;
+    }
+    if (isKid(req)) {
+      res.status(403).json({ error: 'Not available on this profile' });
       return;
     }
     await manager.require().playUrl(pid, url);
@@ -300,6 +332,7 @@ export function apiErrorHandler(err, req, res, next) {
   }
   const status = err.statusCode ?? (err.eid ? 400 : 500);
   res.status(status).json({
+    ...err.details,
     error: err.message || 'Unexpected error',
     eid: err.eid,
     command: err.command,

@@ -10,6 +10,8 @@ import { config } from './config.js';
 import { manager } from './heos/manager.js';
 import { announcer, clips } from './announce/index.js';
 import { createAnnounceRouter } from './api/announce.js';
+import { createProfilesRouter } from './api/profiles.js';
+import { headStart, loadStores } from './content/index.js';
 import { createApiRouter, apiErrorHandler } from './api/routes.js';
 import { attachWebSocket } from './ws/hub.js';
 
@@ -21,6 +23,7 @@ export function createApp() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
   app.use('/api/announce', createAnnounceRouter(announcer, clips));
+  app.use('/api', createProfilesRouter());
   app.use('/api', createApiRouter());
   app.use('/api', (req, res) => res.status(404).json({ error: `No such endpoint: ${req.method} ${req.originalUrl}` }));
   app.use(express.static(publicDir, { extensions: ['html'] }));
@@ -31,6 +34,7 @@ export function createApp() {
 }
 
 export async function start() {
+  await loadStores();
   const app = createApp();
   const server = http.createServer(app);
   attachWebSocket(server);
@@ -39,6 +43,8 @@ export async function start() {
 
   await new Promise((resolve) => server.listen(config.port, config.host, resolve));
   console.log(`[heos] Web UI listening on http://localhost:${config.port}`);
+
+  headStart.start();
 
   manager
     .init()
@@ -54,6 +60,7 @@ export async function start() {
   const shutdown = async () => {
     console.log('\n[heos] Shutting down…');
     // Give rooms their music back before the connection goes away.
+    headStart.stop();
     await announcer.cancel().catch(() => {});
     await clips.dispose();
     await manager.shutdown();

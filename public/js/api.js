@@ -12,8 +12,11 @@ function upload(url, blob) {
   return send('POST', url, { headers: { 'content-type': blob.type || 'application/octet-stream' }, body: blob });
 }
 
+let profileId = null;
+
 async function send(method, url, { headers, body }) {
-  const response = await fetch(url, { method, headers, body });
+  const merged = profileId ? { ...headers, 'x-heos-profile': profileId } : headers;
+  const response = await fetch(url, { method, headers: merged, body });
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
@@ -35,6 +38,10 @@ const query = (params) => {
 };
 
 export const api = {
+  /** Who is asking: sent as `X-Heos-Profile` on every request. `null` is an adult. */
+  setProfile: (id) => {
+    profileId = id || null;
+  },
   status: () => request('GET', '/api/status'),
   discover: () => request('POST', '/api/discover'),
   connect: (host, port) => request('POST', '/api/connect', { host, port }),
@@ -67,6 +74,14 @@ export const api = {
   playUrl: (pid, url) => request('POST', '/api/play-url', { pid, url }),
   addFavorite: (payload) => request('POST', '/api/favorites', payload),
   removeFavorite: (mid) => request('DELETE', `/api/favorites/${encodeURIComponent(mid)}`),
+
+  profiles: () => request('GET', '/api/profiles'),
+  createProfile: (name, kind) => request('POST', '/api/profiles', { name, kind }),
+  updateProfile: (id, patch) => request('PATCH', `/api/profiles/${encodeURIComponent(id)}`, patch),
+  deleteProfile: (id) => request('DELETE', `/api/profiles/${encodeURIComponent(id)}`),
+  approvals: () => request('GET', '/api/kid-approvals'),
+  approve: (item) => request('POST', '/api/kid-approvals', { item }),
+  unapprove: (key) => request('DELETE', `/api/kid-approvals/${encodeURIComponent(key)}`),
 
   announceInfo: () => request('GET', '/api/announce'),
   announceText: (payload) => request('POST', '/api/announce', payload),

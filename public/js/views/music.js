@@ -6,12 +6,13 @@
  */
 
 import { api } from '../api.js';
-import { artwork, debounce, fill, h } from '../dom.js';
+import { artwork, debounce, fill, h, listNote } from '../dom.js';
 import { icon } from '../icons.js';
 import { chooseRoom, describeType, openItemActions, playItem } from '../actions.js';
 import { showSheet } from '../components/sheet.js';
 import { attempt } from '../components/toast.js';
-import { setTab, state, store, targetPlayer } from '../store.js';
+import { openProfilePicker } from '../profiles.js';
+import { currentProfile, isKidProfile, setTab, state, store, targetPlayer } from '../store.js';
 
 const PAGE_SIZE = 100;
 const FAVORITES_SID = 1028;
@@ -32,6 +33,14 @@ export class MusicView {
     });
     store.on('players', () => this.applyNowPlaying());
     store.on('target', () => this.renderHeader());
+    store.on('profile', () => {
+      void this.loadSources();
+    });
+    store.on('profiles', () => this.renderHeader());
+    // Catalogue checks finished: a kid's list may now show songs that were still being checked.
+    const recheck = debounce(() => void this.reloadChecking(), 500);
+    store.on('verdicts', recheck);
+    store.on('profile', () => recheck.cancel());
   }
 
   current() {
@@ -46,14 +55,18 @@ export class MusicView {
   async loadSources() {
     this.stack = [{ kind: 'sources', title: 'Music', loading: true }];
     this.render();
+    const epoch = state.profileEpoch;
+    const level = this.current();
     try {
       const { sources } = await api.sources();
+      if (epoch !== state.profileEpoch) return;
       state.sources = sources;
       store.emit('sources', sources);
     } catch (err) {
-      this.current().error = err.message;
+      if (epoch !== state.profileEpoch) return;
+      level.error = err.message;
     }
-    this.current().loading = false;
+    level.loading = false;
     this.render();
   }
 
@@ -102,21 +115,98 @@ export class MusicView {
 
   async load(level, { append = false } = {}) {
     level.loading = true;
-    if (!append) level.items = [];
+    if (!append) {
+      level.items = [];
+      level.rawOffset = 0;
+      level.hidden = 0;
+      level.checking = 0;
+    }
     this.render();
+    const epoch = state.profileEpoch;
     try {
-      const start = append ? level.items.length : 0;
+      // Kid pages hide rows, so paging follows what the server read, not what it returned.
+      const start = append ? level.rawOffset : 0;
       const result = await api.browse({ sid: level.sid, cid: level.cid, start, count: PAGE_SIZE });
+      if (epoch !== state.profileEpoch) return;
       level.items = append ? [...level.items, ...result.items] : result.items;
-      level.total = result.total ?? level.items.length;
+      level.rawOffset = start + (result.rawReturned ?? result.items.length);
+      level.hidden = (append ? level.hidden : 0) + (result.hidden ?? 0);
+      level.checking = (append ? level.checking : 0) + (result.checking ?? 0);
+      level.total = result.total ?? level.rawOffset;
       level.options = result.options ?? [];
       level.error = null;
       if (level.searchable && level.criteria === undefined) void this.loadCriteria(level);
     } catch (err) {
+      if (epoch !== state.profileEpoch) return;
       level.error = err.message;
     }
     level.loading = false;
     this.render();
+  }
+
+  /**
+   * Re-fetch what a kid is looking at once the catalogue has judged more songs.
+   * Pages already loaded are fetched again from 0 up to `rawOffset` and swapped in
+   * without a spinner, so scroll position and loaded pages survive.
+   */
+  async reloadChecking() {
+    if (!isKidProfile()) return;
+    const level = this.current();
+    if (level.kind !== 'browse' || level.loading || level.searching) return;
+    const epoch = state.profileEpoch;
+    const scrollTop = this.body.scrollTop;
+    const apply = () => {
+      if (epoch !== state.profileEpoch || this.current() !== level || level.loading || level.searching) return false;
+      return true;
+    };
+
+    try {
+      if (Array.isArray(level.results)) {
+        if (!(level.resultsChecking > 0)) return;
+        const { query, scid } = level;
+        const result = await api.search({ sid: level.sid, q: query, scid, count: scid ? 60 : undefined });
+        if (!apply() || level.query !== query || level.scid !== scid || !Array.isArray(level.results)) return;
+        this.applyResults(level, result);
+      } else {
+        if (!(level.checking > 0)) return;
+        const through = level.rawOffset;
+        let items = [];
+        let hidden = 0;
+        let checking = 0;
+        let offset = 0;
+        let total = level.total;
+        while (offset < through) {
+          const result = await api.browse({ sid: level.sid, cid: level.cid, start: offset, count: PAGE_SIZE });
+          if (!apply() || level.rawOffset !== through) return;
+          const returned = result.rawReturned ?? result.items.length;
+          items = items.concat(result.items);
+          hidden += result.hidden ?? 0;
+          checking += result.checking ?? 0;
+          total = result.total ?? total;
+          offset += returned;
+          if (!returned) break;
+        }
+        level.items = items;
+        level.hidden = hidden;
+        level.checking = checking;
+        level.total = total;
+        level.rawOffset = offset;
+      }
+    } catch {
+      return; // a failed refresh keeps the list as it was
+    }
+    this.render();
+    this.body.scrollTop = scrollTop;
+  }
+
+  applyResults(level, result) {
+    const kid = isKidProfile();
+    level.results = rankResults(result.items, level.query);
+    level.resultsTotal = kid ? result.items.length : result.total ?? result.items.length;
+    // Per-criteria counts are taken before the kid filter, so kids don't see them.
+    level.resultGroups = kid ? null : result.groups ?? null;
+    level.resultsHidden = result.hidden ?? 0;
+    level.resultsChecking = result.checking ?? 0;
   }
 
   async loadCriteria(level) {
@@ -139,14 +229,15 @@ export class MusicView {
     }
     level.searching = true;
     this.render();
+    const epoch = state.profileEpoch;
     try {
       // No scid searches every criteria at once ("All").
       const result = await api.search({ sid: level.sid, q: query, scid, count: scid ? 60 : undefined });
-      level.results = rankResults(result.items, query);
-      level.resultsTotal = result.total ?? result.items.length;
-      level.resultGroups = result.groups ?? null;
+      if (epoch !== state.profileEpoch) return;
+      this.applyResults(level, result);
       level.error = null;
     } catch (err) {
+      if (epoch !== state.profileEpoch) return;
       level.results = [];
       level.error = err.message;
     }
@@ -186,6 +277,12 @@ export class MusicView {
           )
         : null,
       h(
+        'button.profilechip',
+        { type: 'button', title: 'Choose who is listening', onclick: () => openProfilePicker() },
+        icon('user'),
+        h('span', null, currentProfile()?.name ?? "Who's listening?"),
+      ),
+      h(
         'button.roomchip',
         { type: 'button', title: 'Choose the room music plays in', onclick: () => chooseRoom() },
         icon('speaker'),
@@ -210,16 +307,18 @@ export class MusicView {
       h('div.rows', null, local.map((source) => this.sourceRow(source))),
       services.length ? h('div.section-title', null, 'Music services') : null,
       h('div.rows', null, services.map((source) => this.sourceRow(source))),
-      h(
-        'div',
-        { style: { padding: '18px 16px 8px' } },
-        h(
-          'button.btn.btn--ghost.btn--block',
-          { type: 'button', onclick: () => this.promptForUrl() },
-          icon('link'),
-          'Play a stream URL',
-        ),
-      ),
+      isKidProfile()
+        ? null
+        : h(
+            'div',
+            { style: { padding: '18px 16px 8px' } },
+            h(
+              'button.btn.btn--ghost.btn--block',
+              { type: 'button', onclick: () => this.promptForUrl() },
+              icon('link'),
+              'Play a stream URL',
+            ),
+          ),
     ];
   }
 
@@ -260,12 +359,23 @@ export class MusicView {
       nodes.push(errorState(level.error, () => this.load(level)));
       return nodes;
     }
+    const hidden = (showingResults ? level.resultsHidden : level.hidden) ?? 0;
+    const checking = (showingResults ? level.resultsChecking : level.checking) ?? 0;
+    const remaining = showingResults ? 0 : (level.total ?? 0) - (level.rawOffset ?? level.items.length);
+    const note = listNote(hidden, checking);
+
     if (!items.length) {
-      nodes.push(
-        showingResults
-          ? empty('No results', `Nothing matched “${level.query}”.`)
-          : empty('Nothing here', 'This folder is empty.'),
-      );
+      if (hidden > 0) {
+        nodes.push(empty(`All ${hidden} hidden`, 'Nothing here is available on this profile.'));
+        if (checking > 0) nodes.push(note);
+      } else if (showingResults) {
+        nodes.push(empty('No results', `Nothing matched “${level.query}”.`));
+        if (note) nodes.push(note);
+      } else {
+        nodes.push(empty('Nothing here', 'This folder is empty.'));
+        if (note) nodes.push(note);
+      }
+      if (remaining > 0) nodes.push(this.loadMoreButton(level, remaining));
       return nodes;
     }
 
@@ -290,21 +400,21 @@ export class MusicView {
       h('div.rows', null, items.map((item, index) => this.itemRow(item, level, numbered ? index + 1 : null, query))),
     );
 
-    const remaining = (level.total ?? 0) - level.items.length;
-    if (!showingResults && remaining > 0) {
-      nodes.push(
-        h(
-          'div',
-          { style: { padding: '14px 16px' } },
-          h(
-            'button.btn.btn--ghost.btn--block',
-            { type: 'button', onclick: () => this.load(level, { append: true }) },
-            `Load ${Math.min(remaining, PAGE_SIZE)} more`,
-          ),
-        ),
-      );
-    }
+    if (note) nodes.push(note);
+    if (remaining > 0) nodes.push(this.loadMoreButton(level, remaining));
     return nodes;
+  }
+
+  loadMoreButton(level, remaining) {
+    return h(
+      'div',
+      { style: { padding: '14px 16px' } },
+      h(
+        'button.btn.btn--ghost.btn--block',
+        { type: 'button', onclick: () => this.load(level, { append: true }) },
+        `Load ${Math.min(remaining, PAGE_SIZE)} more`,
+      ),
+    );
   }
 
   renderSearchBar(level) {
@@ -459,6 +569,12 @@ export class MusicView {
         'span.row__meta',
         null,
         query ? h('span.row__badge', null, describeType(item.type) || item.matchedBy?.[0] || 'Item') : null,
+        !isKidProfile() && item.rating === 'explicit'
+          ? h('span.row__badge.row__badge--explicit', { title: 'Explicit' }, 'E')
+          : null,
+        !isKidProfile() && item.rating === 'unknown'
+          ? h('span.row__badge', { title: 'Rating unknown' }, '?')
+          : null,
         h('span', { class: 'row__eq' }),
         isContainer ? icon('chevron') : null,
         item.playable || isContainer

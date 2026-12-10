@@ -49,6 +49,21 @@ npm run demo       # no hardware? run against the built-in HEOS simulator
   a one-tap favourite button while radio is playing.
 - The play queue: reorderable numbering, tap to jump, swipe-free remove, clear, and save-as-playlist.
 
+**Profiles and kids**
+
+- **Say who is listening.** The chip at the top of the Music tab opens a picker. There are no
+  passwords: a profile is just a name and a kind, **adult** or **kid**. Adults add, rename and delete
+  profiles from the same sheet, and use the app exactly as before.
+- **What a kid sees.** While a kid profile is picked, explicit songs are left out of browsing, search,
+  favourites, history, playlists, the queue tools and the Play and Add to Queue buttons on albums and
+  playlists. A list says how many it hid ("3 hidden"), never what they were. Playing a whole album
+  plays only its allowed tracks ("Queued 4 of 7"). The stream-URL escape hatch is not offered.
+- **OK for kids.** An adult can mark a song, album or radio station as OK for kids from its "…" menu,
+  and take the mark off again. Kids see radio stations only once they are marked OK.
+- **A head start.** In the background, about a minute after start and then daily, only when a kid
+  profile exists, the app slowly checks the music it already knows about (local media servers, HEOS
+  playlists, favourites and History), so a kid's lists are ready when they are opened.
+
 **Announce tab**
 
 Something the HEOS app does not do: say something to the house.
@@ -113,6 +128,8 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_MOCK` | `0` | Force the simulator |
 | `HEOS_MOCK_FALLBACK` | `1` | Use the simulator when discovery finds nothing |
 | `HEOS_DISCOVERY_TIMEOUT` | `5000` | How long to listen for SSDP replies, in ms |
+| `HEOS_DATA_DIR` | `./data` | Where profiles, kid approvals and checked verdicts are kept |
+| `HEOS_CONTENT_CHECK` | `auto` | How explicit music is detected: `auto`, `online`, `mock`, or `none` (sends nothing; kids then see only approved songs and songs labelled `[Clean]` or similar) |
 | `HEOS_USERNAME` / `HEOS_PASSWORD` | — | HEOS account, signed in on connect to unlock services |
 | `HEOS_PUBLIC_URL` | derived | Origin the *speakers* fetch announcement audio from, e.g. `http://192.168.1.20:3000` |
 | `HEOS_TTS_ENGINE` | `auto` | `auto`, `say`, `espeak`, `sapi`, `command`, `tone`, or `none` |
@@ -120,7 +137,9 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_TTS_COMMAND` | — | Your own speech command; see [Announcements](#announcements) |
 
 Credentials are only ever sent to the speaker over the local `sign_in` command; nothing is stored on
-disk.
+disk. (Profiles, kid approvals and content verdicts are kept in `HEOS_DATA_DIR`.) `HEOS_DATA_DIR`
+must be writable and must survive upgrades: for a service install, point it at somewhere like
+`/var/lib/heos-web-app`, not at the release folder that an upgrade replaces.
 
 ## Announcements
 
@@ -176,6 +195,13 @@ placeholder is never used for real speakers.
   matters.
 - **There is no sign-in**, here or anywhere else in the app: anyone who can reach the port can make
   the speakers talk. Keep it on a network you trust, as you would the HEOS app itself.
+- **Kid profiles check song titles online.** Titles are checked online only when a kid profile
+  exists. To tell whether a song is explicit, the song's title, artist and album — never a profile
+  name — are sent to Deezer's and Apple's public catalogues. Set `HEOS_CONTENT_CHECK=none` to send
+  nothing; kids then see only songs marked OK for kids and songs labelled `[Clean]` or similar.
+- **Kid profiles stop accidents, not determined kids.** Anyone can pick an adult profile. The filter
+  controls what a kid profile can put on, not what plays nearby: what an adult plays in a room is
+  shown as-is.
 - **One announcement at a time.** A second is refused until the first has finished; otherwise it
   would save the first one's clip and volume as "what the room was doing" and restore to that.
 
@@ -241,6 +267,19 @@ curl -X POST 'localhost:3000/api/announce/audio?pids=100001&volume=45' \
 curl localhost:3000/api/announce            # progress of the one in flight
 curl -X DELETE localhost:3000/api/announce  # stop it and restore the rooms
 ```
+
+Profiles and kid approvals (`kind` is `adult` or `kid`; changes are refused while a kid profile is
+active):
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/profiles` | List profiles |
+| `POST /api/profiles` | Create one: `{"name": "...", "kind": "kid"}` |
+| `PATCH /api/profiles/:id` | Rename or change kind |
+| `DELETE /api/profiles/:id` | Delete a profile |
+| `GET /api/kid-approvals` | List songs, albums and stations marked OK for kids |
+| `POST /api/kid-approvals` | Mark one OK: `{"item": {...}}` |
+| `DELETE /api/kid-approvals/:key` | Take the mark off |
 
 `action` is one of `PLAY_NOW`, `PLAY_NEXT`, `ADD_TO_END`, `REPLACE_AND_PLAY`. Failures come back as
 `{"error": "...", "eid": 6}`, carrying the device's own error id and wording.
