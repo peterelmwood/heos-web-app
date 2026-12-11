@@ -167,3 +167,10 @@ export const SOURCE_IDS = {
   AUX_INPUT: 1027,
   FAVORITES: 1028,
 };
+
+/**
+ * The title a player reports for a stream started with
+ * `browse/play_stream?url=`. A URL has no metadata of its own, so this is all
+ * there is to recognise one by.
+ */
+export const URL_STREAM_TITLE = 'Url Stream';

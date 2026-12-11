@@ -20,6 +20,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
+import { URL_STREAM_TITLE } from '../heos/protocol.js';
 import { normaliseText } from './tts.js';
 import { padWav, sniffAudio } from './wav.js';
 
@@ -29,6 +30,12 @@ const MAX_URL_LENGTH = 255;
 const DEFAULT_TIMINGS = {
   /** How long after a clip's stated length we stop waiting for the player to say so. */
   endGraceMs: 4000,
+  /**
+   * How near its stated length a clip must have played for whatever the player
+   * does next to count as the clip running out. Players report the end a
+   * little early or late; either way it falls inside the trailing silence.
+   */
+  endSlackMs: 500,
   /**
    * How long to wait for evidence that the clip is playing before asking the
    * player outright. Generous on purpose: giving up early cuts off a speaker
@@ -56,6 +63,23 @@ const DEFAULT_TIMINGS = {
 };
 
 const fail = (message, statusCode) => Object.assign(new Error(message), { statusCode });
+
+/**
+ * Whether a now-playing report is a queue track that a listener chose, as
+ * opposed to a stream played from a URL — which is what our own clip is.
+ *
+ * The type and queue id alone do not tell them apart. A Denon AVR-S970H
+ * reports a URL stream as a `song` with a queue id, and sends "now playing
+ * changed" a second time when the stream starts; taking that for a listener's
+ * track ended every announcement on it within half a second. Only the title
+ * differs.
+ *
+ * @param {{type: string|null, qid: number|null, song: string|null}} now
+ */
+const isListenersQueueTrack = (now) => now.type === 'song' && Boolean(now.qid) && !isUrlStream(now);
+
+/** Whether a now-playing report is a stream played from a URL, going by its title. */
+const isUrlStream = (now) => now.song === URL_STREAM_TITLE;
 
 export class Announcer extends EventEmitter {
   /**
@@ -426,6 +450,13 @@ export class Announcer extends EventEmitter {
    * Timers back every stage, so a silent speaker still gets its room back: if
    * there is no evidence of playback after a while we ask the player outright,
    * and once playing, the clip's own length plus a grace period is the limit.
+   *
+   * Not every player stops when a clip runs out. A Denon AVR-S970H puts a URL
+   * stream in its queue and carries on to the entry after it: it starts that
+   * entry, or reports a playback error if it cannot. So once the clip has
+   * played for about its own length (`ranOut`), a new now-playing or a
+   * playback error is the clip ending — not a listener taking over, and not a
+   * failed announcement.
    */
   #waitForEnd(client, pid, clip, signal, trace = () => {}) {
     let settle;
@@ -434,6 +465,7 @@ export class Announcer extends EventEmitter {
     });
     let switched = false;
     let playing = false;
+    let playingSince = null;
     let progressTraced = false;
     let done = false;
     let startTimer = null;
@@ -454,12 +486,17 @@ export class Announcer extends EventEmitter {
     const markPlaying = () => {
       if (playing) return;
       playing = true;
+      playingSince = Date.now();
       clearTimeout(startTimer);
       endTimer = setTimeout(
         () => finish('timeout'),
         (clip.durationMs ?? this.timings.unknownLengthLimitMs) + this.timings.endGraceMs,
       );
     };
+
+    /** Has the clip played for about as long as it lasts? Never true for a clip of unknown length. */
+    const ranOut = () =>
+      playing && clip.durationMs != null && Date.now() - playingSince >= clip.durationMs - this.timings.endSlackMs;
 
     const confirmStopped = () => {
       clearTimeout(confirmTimer);
@@ -500,18 +537,25 @@ export class Announcer extends EventEmitter {
             switched = true;
             break;
           }
-          // Something else began after our clip did. If it is a track from the
-          // queue, someone took the room over on purpose: leave them to it.
+          if (ranOut()) {
+            finish('ended');
+            break;
+          }
+          // Now-playing changed again after our clip was accepted. If a track
+          // from the queue is what is playing, someone took the room over on
+          // purpose: leave them to it. Our own clip can cause this event too
+          // (see `isListenersQueueTrack`), and that is not a takeover.
           client
             .getNowPlaying(pid)
             .then((now) => {
-              if (now.type === 'song' && now.qid) finish('replaced');
+              if (isListenersQueueTrack(now)) finish('replaced');
             })
             .catch(() => {});
           break;
         case 'player_playback_error':
           trace('playback_error', { error: typeof event.error === 'string' ? event.error : undefined });
-          finish('error', typeof event.error === 'string' ? event.error : null);
+          if (ranOut()) finish('ended');
+          else finish('error', typeof event.error === 'string' ? event.error : null);
           break;
         default:
           break;
@@ -550,7 +594,9 @@ export class Announcer extends EventEmitter {
     // If we are the ones ending it — cancelled, or we stopped waiting — the
     // clip may still be sounding. Silence it before anything is put back, or it
     // would carry on at the restored volume after being reported finished.
-    if (target.outcome === 'cancelled' || target.outcome === 'timeout') {
+    // A clip that ran out gets the same: a player that carries on into its
+    // queue afterwards would otherwise be left playing something nobody chose.
+    if (target.outcome === 'cancelled' || target.outcome === 'timeout' || target.outcome === 'ended') {
       trace(target.pid, 'stop');
       await quiet(client.setPlayState(target.pid, 'stop'));
     }
@@ -573,11 +619,13 @@ export class Announcer extends EventEmitter {
     const now = before.nowPlaying ?? {};
     const mid = now.mid ?? '';
     const replay = async () => {
-      if (now.type === 'song' && now.qid) return client.playQueueItem(target.pid, now.qid);
+      if (isListenersQueueTrack(now)) return client.playQueueItem(target.pid, now.qid);
       if (mid.startsWith('inputs/')) {
         return client.playInput({ pid: target.pid, input: mid, sourcePid: target.inputSource });
       }
       if (/^https?:\/\//i.test(mid)) return client.playUrl(target.pid, mid);
+      // A URL stream reported without its address cannot be started again.
+      if (isUrlStream(now)) return null;
       if (now.sid && mid) {
         return client.addToQueue({ pid: target.pid, sid: now.sid, mid, name: now.station ?? now.song, isStation: true });
       }
@@ -587,7 +635,7 @@ export class Announcer extends EventEmitter {
     if (before.state === 'play') {
       trace(target.pid, 'replay');
       await quiet(replay());
-    } else if (now.type === 'song' && now.qid) {
+    } else if (isListenersQueueTrack(now)) {
       // The room was paused or stopped on a queue track. Re-select it so the
       // room shows that track again rather than the announcement, and so that
       // pressing play resumes the music. HEOS cannot cue a track without
