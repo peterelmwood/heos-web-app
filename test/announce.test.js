@@ -1185,6 +1185,84 @@ describe('announcer when the speaker misbehaves', () => {
     }
   });
 
+  test('a playback error as the clip runs out is the end of the clip, not a failure', async () => {
+    // A Denon AVR-S970H keeps URL streams in its queue and carries on to the
+    // entry after the clip. When that entry is an older clip that is gone, it
+    // reports a playback error at the moment our clip finishes.
+    const lines = [];
+    const h = await harness({
+      device: { urlStreamStyle: 'queued-song', whenClipEnds: 'error' },
+      log: (line) => lines.push(line),
+    });
+    try {
+      const pid = h.pid('Living Room');
+      await h.client.setVolume(pid, 20);
+
+      const result = await h.announce({ pids: [pid], volume: 60 });
+
+      assert.equal(result.phase, 'done', `the clip played in full; saw\n${lines.join('\n')}`);
+      assert.equal(result.targets[0].status, 'done');
+      assert.equal(result.targets[0].error, null);
+      assert.ok(lines.some((line) => line.endsWith(` ${pid} outcome outcome=ended`)), lines.join('\n'));
+      assert.equal((await h.client.getPlayerState(pid)).volume, 20);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a receiver that carries on into its queue when the clip runs out is stopped and put back', async () => {
+    // The same receiver, when the entry after the clip can be played: it
+    // starts, at the announcement volume, and no stop is ever reported.
+    const lines = [];
+    const h = await harness({
+      device: { urlStreamStyle: 'queued-song', whenClipEnds: 'next' },
+      log: (line) => lines.push(line),
+    });
+    try {
+      const pid = h.pid('Living Room');
+      const music = await startMusic(h, 'Living Room', { volume: 20 });
+      await h.client.setPlayState(pid, 'stop');
+
+      const started = Date.now();
+      const result = await h.announce({ pids: [pid], volume: 60 });
+      const elapsed = Date.now() - started;
+
+      assert.equal(result.phase, 'done');
+      assert.ok(
+        lines.some((line) => line.endsWith(` ${pid} outcome outcome=ended`)),
+        `the clip running out is its end, not a listener taking over; saw\n${lines.join('\n')}`,
+      );
+      assert.ok(elapsed < result.durationMs + 600, `took ${elapsed}ms for a ${result.durationMs}ms clip: it was left to time out`);
+      const after = await h.client.getPlayerState(pid);
+      assert.equal(after.state, 'stop', 'the room was idle, so nothing may be left playing');
+      assert.equal(after.volume, 20);
+      assert.equal(after.nowPlaying.song, music.nowPlaying.song, 'and it is back on its own track');
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a room still showing an earlier announcement is not cued back onto it', async () => {
+    // Such a receiver goes on reporting the last clip as a queue track after
+    // it has finished. Cueing "that track" would start whatever has its queue
+    // id now, which on the receiver is another old clip.
+    const lines = [];
+    const h = await harness({ device: { urlStreamStyle: 'queued-song' }, log: (line) => lines.push(line) });
+    try {
+      const pid = h.pid('Kitchen');
+      await h.announce({ pids: [pid], volume: 40 });
+      assert.equal((await h.client.getPlayerState(pid)).nowPlaying.qid, 1, 'the finished clip still looks like a queue track');
+
+      lines.length = 0;
+      const result = await h.announce({ pids: [pid], volume: 40 });
+
+      assert.equal(result.phase, 'done');
+      assert.ok(!lines.some((line) => / restore action=(cue|replay)$/.test(line)), lines.join('\n'));
+    } finally {
+      await h.close();
+    }
+  });
+
   test('a clip still playing when we stop waiting for it is stopped, not left running', async () => {
     // An upload that does not state its length is given a ceiling. When that
     // expires the room is restored — which must include silencing the clip.

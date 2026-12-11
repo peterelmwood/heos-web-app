@@ -153,6 +153,12 @@ export class MockHeosDevice extends EventEmitter {
    *   `song` with a queue id, and "now playing changed" is sent a second time
    *   when playback starts. Only the reporting is modelled; the queue itself
    *   is left alone.
+   * @param {'stop'|'error'|'next'} [options.whenClipEnds] what happens when a
+   *   finite URL stream runs out. `stop` (the default): the player stops and
+   *   says so. The other two are what a Denon AVR-S970H does, because it puts
+   *   the stream in its queue and carries on to the entry after it. `error`:
+   *   that entry cannot be played, so a playback error is reported before the
+   *   stop. `next`: that entry can be played, so it starts, with no stop at all.
    */
   constructor({
     host = '127.0.0.1',
@@ -161,6 +167,7 @@ export class MockHeosDevice extends EventEmitter {
     mayFetch = isLoopbackUrl,
     bufferMs = 0,
     urlStreamStyle = 'station',
+    whenClipEnds = 'stop',
   } = {}) {
     super();
     this.host = host;
@@ -169,6 +176,7 @@ export class MockHeosDevice extends EventEmitter {
     this.mayFetch = mayFetch;
     this.bufferMs = bufferMs;
     this.urlStreamStyle = urlStreamStyle;
+    this.whenClipEnds = whenClipEnds;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -582,8 +590,20 @@ export class MockHeosDevice extends EventEmitter {
         player.position += this.tickMs;
         const length = player.station.durationMs ?? 0;
         // A finite clip played from a URL simply stops when it runs out; the
-        // player keeps showing it and does not move on to anything else.
+        // player keeps showing it and does not move on to anything else —
+        // unless the device is set up to do what some receivers do instead
+        // (see `whenClipEnds`).
         if (length && player.position >= length) {
+          if (this.whenClipEnds === 'next' && player.queue.length) {
+            player.station = null;
+            player.currentQid = player.queue[0].qid;
+            player.position = 0;
+            this.#emitNowPlaying(pid);
+            continue;
+          }
+          if (this.whenClipEnds === 'error') {
+            this.#broadcast('player_playback_error', { pid, error: 'Playback error. Could not decode the audio stream' });
+          }
           player.state = 'stop';
           player.position = 0;
           this.#broadcast('player_state_changed', { pid, state: 'stop' });
