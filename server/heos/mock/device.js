@@ -10,7 +10,7 @@
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { parseWav, sniffAudio } from '../../announce/wav.js';
-import { parseCommand, stringifyAttributes, SOURCE_IDS } from '../protocol.js';
+import { parseCommand, stringifyAttributes, SOURCE_IDS, URL_STREAM_TITLE } from '../protocol.js';
 import {
   art,
   findStation,
@@ -147,14 +147,28 @@ export class MockHeosDevice extends EventEmitter {
    *   simulator is allowed to actually request; see `#playUrl`
    * @param {number} [options.bufferMs] how long a URL stream takes to start
    *   after it is requested, as a speaker on slow Wi-Fi would
+   * @param {'station'|'queued-song'} [options.urlStreamStyle] how a URL stream
+   *   is reported while it plays. `station` (the default) is a station outside
+   *   the queue. `queued-song` is what a Denon AVR-S970H does: the stream is a
+   *   `song` with a queue id, and "now playing changed" is sent a second time
+   *   when playback starts. Only the reporting is modelled; the queue itself
+   *   is left alone.
    */
-  constructor({ host = '127.0.0.1', port = 0, tickMs = TICK_MS, mayFetch = isLoopbackUrl, bufferMs = 0 } = {}) {
+  constructor({
+    host = '127.0.0.1',
+    port = 0,
+    tickMs = TICK_MS,
+    mayFetch = isLoopbackUrl,
+    bufferMs = 0,
+    urlStreamStyle = 'station',
+  } = {}) {
     super();
     this.host = host;
     this.requestedPort = port;
     this.tickMs = tickMs;
     this.mayFetch = mayFetch;
     this.bufferMs = bufferMs;
+    this.urlStreamStyle = urlStreamStyle;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -507,6 +521,20 @@ export class MockHeosDevice extends EventEmitter {
     const player = this.#player(pid);
     if (player.station) {
       const station = player.station;
+      if (station.isUrlStream && this.urlStreamStyle === 'queued-song') {
+        // Field for field what a Denon AVR-S970H answers while a URL plays.
+        return {
+          type: 'song',
+          song: URL_STREAM_TITLE,
+          album: URL_STREAM_TITLE,
+          artist: URL_STREAM_TITLE,
+          image_url: '',
+          album_id: '1',
+          mid: '1',
+          qid: '1',
+          sid: String(SOURCE_IDS.LOCAL_MUSIC),
+        };
+      }
       return {
         type: 'station',
         song: station.description ?? '',
@@ -1022,7 +1050,15 @@ export class MockHeosDevice extends EventEmitter {
     const { pid, url } = attrs;
     if (url.length > 255) throw new HeosError(9, 'URL too long');
 
-    const stream = { mid: url, name: 'Url Stream', description: url, image: art('URL'), sid: '', durationMs: 0 };
+    const stream = {
+      mid: url,
+      name: URL_STREAM_TITLE,
+      description: url,
+      image: art('URL'),
+      sid: '',
+      durationMs: 0,
+      isUrlStream: true,
+    };
     const wasPlaying = player.state === 'play';
     player.station = stream;
     player.currentQid = null;
@@ -1053,6 +1089,7 @@ export class MockHeosDevice extends EventEmitter {
       player.position = 0;
       player.state = 'play';
       this.#broadcast('player_state_changed', { pid, state: 'play' });
+      if (this.urlStreamStyle === 'queued-song') this.#broadcast('player_now_playing_changed', { pid });
     });
     return { message: { pid, url } };
   }

@@ -1131,6 +1131,60 @@ describe('announcer when the speaker misbehaves', () => {
     }
   });
 
+  test('a receiver that reports the clip itself as a queue track still plays it to the end', async () => {
+    // A Denon AVR-S970H reports a URL stream as a `song` with a queue id, and
+    // sends "now playing changed" a second time when the stream starts. That
+    // is the announcement itself, not a listener taking the room over.
+    const lines = [];
+    const h = await harness({ device: { urlStreamStyle: 'queued-song' }, log: (line) => lines.push(line) });
+    try {
+      const pid = h.pid('Living Room');
+      await h.client.setVolume(pid, 20);
+
+      const started = Date.now();
+      const result = await h.announce({ pids: [pid], volume: 60 });
+      const elapsed = Date.now() - started;
+
+      assert.equal(result.phase, 'done');
+      assert.ok(
+        lines.some((line) => line.endsWith(` ${pid} outcome outcome=ended`)),
+        `the clip must be waited for, not handed over as replaced; saw\n${lines.join('\n')}`,
+      );
+      assert.ok(elapsed >= result.durationMs, `restored ${elapsed}ms into a ${result.durationMs}ms clip`);
+      assert.equal((await h.client.getPlayerState(pid)).volume, 20);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('on such a receiver, a listener who starts a queue track still gets to keep it', async () => {
+    const h = await harness({ device: { urlStreamStyle: 'queued-song' } });
+    try {
+      const pid = h.pid('Living Room');
+      await startMusic(h, 'Living Room', { volume: 20 });
+      const albums = await h.client.browse({ sid: SOURCE_IDS.LOCAL_MUSIC, cid: 'albums' });
+      const other = await h.client.browse({ sid: SOURCE_IDS.LOCAL_MUSIC, cid: albums.items[3].cid });
+
+      await h.announcer.announceText({ text: 'word '.repeat(30), pids: [pid], volume: 50 });
+      await until(() => h.announcer.current.targets[0].status === 'playing', { message: 'the clip to start' });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await h.client.addToQueue({
+        pid,
+        sid: SOURCE_IDS.LOCAL_MUSIC,
+        cid: albums.items[3].cid,
+        aid: ADD_CRITERIA.REPLACE_AND_PLAY,
+      });
+      await h.announcer.finished;
+
+      const now = await h.client.getPlayerState(pid);
+      assert.equal(now.nowPlaying.song, other.items[0].name, 'the listener’s choice wins over our restore');
+      assert.equal(now.state, 'play');
+      assert.equal(now.volume, 20, 'levels are still put back');
+    } finally {
+      await h.close();
+    }
+  });
+
   test('a clip still playing when we stop waiting for it is stopped, not left running', async () => {
     // An upload that does not state its length is given a ceiling. When that
     // expires the room is restored — which must include silencing the clip.

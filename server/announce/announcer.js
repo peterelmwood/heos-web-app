@@ -20,6 +20,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
+import { URL_STREAM_TITLE } from '../heos/protocol.js';
 import { normaliseText } from './tts.js';
 import { padWav, sniffAudio } from './wav.js';
 
@@ -56,6 +57,20 @@ const DEFAULT_TIMINGS = {
 };
 
 const fail = (message, statusCode) => Object.assign(new Error(message), { statusCode });
+
+/**
+ * Whether a now-playing report is a queue track that a listener chose, as
+ * opposed to a stream played from a URL — which is what our own clip is.
+ *
+ * The type and queue id alone do not tell them apart. A Denon AVR-S970H
+ * reports a URL stream as a `song` with a queue id, and sends "now playing
+ * changed" a second time when the stream starts; taking that for a listener's
+ * track ended every announcement on it within half a second. Only the title
+ * differs.
+ *
+ * @param {{type: string|null, qid: number|null, song: string|null}} now
+ */
+const isListenersQueueTrack = (now) => now.type === 'song' && Boolean(now.qid) && now.song !== URL_STREAM_TITLE;
 
 export class Announcer extends EventEmitter {
   /**
@@ -500,12 +515,14 @@ export class Announcer extends EventEmitter {
             switched = true;
             break;
           }
-          // Something else began after our clip did. If it is a track from the
-          // queue, someone took the room over on purpose: leave them to it.
+          // Now-playing changed again after our clip was accepted. If a track
+          // from the queue is what is playing, someone took the room over on
+          // purpose: leave them to it. Our own clip can cause this event too
+          // (see `isListenersQueueTrack`), and that is not a takeover.
           client
             .getNowPlaying(pid)
             .then((now) => {
-              if (now.type === 'song' && now.qid) finish('replaced');
+              if (isListenersQueueTrack(now)) finish('replaced');
             })
             .catch(() => {});
           break;
