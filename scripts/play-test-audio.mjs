@@ -34,6 +34,14 @@ Usage: node scripts/play-test-audio.mjs [options]
 
 const DEFAULT_TEXT = 'Alpha. This is a test announcement from the home speaker app. Omega.';
 const FINAL_PHASES = new Set(['done', 'failed', 'cancelled']);
+/** What to say when the app put the room back without seeing the clip play to the end. */
+const OUTCOMES = {
+  timeout: 'the app stopped waiting. The speaker never reported that the clip started, or never that it ended.',
+  replaced: 'something else started playing in the room before the clip ended.',
+  cancelled: 'the announcement was stopped before the clip ended.',
+  skipped: 'the clip was not played in this room.',
+  error: 'the speaker reported a playback error.',
+};
 const POLL_MS = 300;
 /** How long past the clip's own length to keep watching before giving up. */
 const PATIENCE_MS = 30_000;
@@ -210,8 +218,15 @@ async function main() {
 
   const after = await api(options.origin, `/players/${room.pid}`);
   console.log(`Room "${room.name}" after:  ${describeRoom(after)}`);
-  if (result.phase === 'done') {
+  // "done" only means the room was put back. How the clip itself ended is the room's outcome.
+  const outcome = result.targets?.[0]?.outcome;
+  if (result.phase === 'done' && outcome === 'ended') {
     console.log('Result: the app reports that the clip played to the end.');
+  } else if (result.phase === 'done' && outcome) {
+    console.log(`Result: ${OUTCOMES[outcome] ?? `the clip did not play through (${outcome}).`}`);
+    process.exitCode = 1;
+  } else if (result.phase === 'done') {
+    console.log('Result: the app reports the announcement as done, but this version of it does not say how the clip ended.');
   } else if (FINAL_PHASES.has(result.phase)) {
     console.log(`Result: ${result.phase}. ${result.error ?? result.targets?.[0]?.error ?? ''}`.trimEnd());
     process.exitCode = 1;
