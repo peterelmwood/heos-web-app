@@ -1,7 +1,8 @@
 /** Connection and account management, surfaced as a settings sheet. */
 
 import { api } from './api.js';
-import { h } from './dom.js';
+import { checkEmail, checkHost } from './checks.js';
+import { showFormSheet } from './components/form-sheet.js';
 import { showSheet } from './components/sheet.js';
 import { attempt, toast } from './components/toast.js';
 import { openProfileManager } from './profiles.js';
@@ -86,46 +87,44 @@ export async function connect(host, port) {
   return result;
 }
 
-function promptForHost() {
-  const input = h('input', {
-    type: 'text',
-    placeholder: '192.168.1.50',
-    style: inputStyle,
-  });
-  const sheet = showSheet({
+export function promptForHost() {
+  showFormSheet({
     title: 'Connect to a device',
     subtitle: 'Any HEOS speaker on the network will do',
-    items: [{ label: 'Connect', icon: 'link', onSelect: () => input.value.trim() && connect(input.value.trim()) }],
+    fields: [{ name: 'host', label: 'Device address', placeholder: '192.168.1.50', check: checkHost }],
+    actions: [{ label: 'Connect', icon: 'link', submit: ({ host }) => connect(host) }],
   });
-  sheet.querySelector('.sheet__grip').after(h('div', { style: { padding: '6px 18px 12px' } }, input));
-  input.focus();
 }
 
 function promptSignIn() {
-  const username = h('input', { type: 'email', placeholder: 'HEOS account email', style: inputStyle });
-  const password = h('input', { type: 'password', placeholder: 'Password', style: inputStyle });
-  const sheet = showSheet({
+  showFormSheet({
     title: 'HEOS Account',
     subtitle: 'Signing in unlocks your music services',
-    items: [
+    fields: [
+      { name: 'username', label: 'HEOS account email', type: 'email', autocomplete: 'username', check: checkEmail },
+      {
+        name: 'password',
+        label: 'Password',
+        type: 'password',
+        autocomplete: 'current-password',
+        check: (password) => (password ? null : 'Enter your password'),
+      },
+    ],
+    actions: [
       {
         label: 'Sign in',
         icon: 'user',
-        onSelect: async () => {
-          if (!username.value || !password.value) return;
-          const result = await attempt(() => api.signIn(username.value, password.value), { success: 'Signed in' });
+        submit: async ({ username, password }) => {
+          const result = await attempt(() => api.signIn(username, password), { success: 'Signed in' });
           if (result) {
             await refreshStatus();
             await refreshSources(true).catch(() => {});
           }
+          return result;
         },
       },
     ],
   });
-  sheet
-    .querySelector('.sheet__grip')
-    .after(h('div', { style: { padding: '6px 18px 12px', display: 'grid', gap: '8px' } }, username, password));
-  username.focus();
 }
 
 function confirmSignOut() {
@@ -146,12 +145,3 @@ function confirmSignOut() {
     ],
   });
 }
-
-const inputStyle = {
-  width: '100%',
-  padding: '11px 12px',
-  borderRadius: '10px',
-  background: 'var(--bg-raised)',
-  border: '1px solid var(--line)',
-  outline: 'none',
-};

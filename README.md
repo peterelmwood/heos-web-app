@@ -305,7 +305,7 @@ npm run test:unit     # protocol, client, launch and announcement tests — no b
 npm run test:browser  # the UI, driven in Chromium
 ```
 
-75 tests across five files:
+The main files:
 
 - `protocol.test.js` — command encoding and response parsing.
 - `client.test.js` — boots the simulator on a real socket and drives the real client through
@@ -320,9 +320,12 @@ npm run test:browser  # the UI, driven in Chromium
   speakers that cannot fetch the clip, are slow to start it, never report that it started, never
   report that it ended, or are still playing it when the time limit runs out.
   Also WAV parsing, audio sniffing, and that announcement text cannot reach a shell.
+- `forms.test.js` — what counts as a valid name, address, stream URL or account, and that the API
+  refuses the same values the forms do.
 - `browser.test.js` — drives the real UI in Chromium against the real server: the browse hierarchy,
   the action sheet, the mini player, live progress from device events, search, volume interaction,
-  and announcing typed text, a microphone recording and an uploaded file.
+  announcing typed text, a microphone recording and an uploaded file, and every form staying
+  unsubmittable until its input is valid.
 
 The browser tests need a Chromium:
 

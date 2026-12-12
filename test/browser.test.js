@@ -176,6 +176,44 @@ async function playFirstSong(page) {
   return title;
 }
 
+/** Open the app and record every request that is not a plain read. */
+async function openForForms({ before } = {}) {
+  const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+  const sent = [];
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') sent.push(`${request.method()} ${new URL(request.url()).pathname}`);
+  });
+  await before?.(page);
+  await page.goto(BASE, { waitUntil: 'networkidle' });
+  return { page, sent };
+}
+
+const sheetButton = (page, name) => page.locator('.sheet').getByRole('button', { name, exact: true });
+
+async function openProfiles(page) {
+  await page.locator('.tab[data-tab="music"]').click();
+  await page.locator('button.profilechip').click();
+  await sheetButton(page, 'Manage profiles').click();
+}
+
+async function openSystemItem(page, name) {
+  await page.locator('.tab[data-tab="rooms"]').click();
+  await page.getByRole('button', { name: 'System settings' }).click();
+  await sheetButton(page, name).click();
+}
+
+/** Type each value and check whether every named button can be pressed. */
+async function assertButtons(page, input, names, values, enabled) {
+  for (const value of values) {
+    await input.fill(value);
+    for (const name of names) {
+      assert.equal(await sheetButton(page, name).isEnabled(), enabled, `"${name}" with ${JSON.stringify(value)}`);
+    }
+  }
+}
+
+const sheetClosed = (page) => page.locator('.sheet').waitFor({ state: 'detached' });
+
 describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
   test('selects music the way the mobile app does', async (t) => {
     if (!browser) return t.skip('no Chromium available');
@@ -797,6 +835,283 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
       const summary = await page.locator('#screen-music .section-title').innerText();
       assert.match(summary, /Track \d+/);
       assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe('forms accept only valid input', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
+  const removeProfiles = async () => {
+    for (const { id } of (await getJson('/api/profiles')).profiles) await fetch(`${BASE}/api/profiles/${id}`, { method: 'DELETE' });
+  };
+
+  test('a profile cannot be added without a name', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      const name = page.getByLabel('Profile name');
+      const both = ['Add as Adult', 'Add as Kid'];
+      for (const button of both) assert.equal(await sheetButton(page, button).isEnabled(), false, `"${button}" before typing`);
+      await assertButtons(page, name, both, ['Sam'], true);
+      await assertButtons(page, name, both, ['', '   '], false);
+      assert.deepEqual(sent, []);
+
+      await name.fill(' Sam ');
+      await sheetButton(page, 'Add as Kid').click();
+      await sheetButton(page, 'Sam · Kid').waitFor();
+      assert.deepEqual(sent, ['POST /api/profiles']);
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('Enter never picks between adult and kid', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      await page.getByLabel('Profile name').fill('Sam');
+      await page.getByLabel('Profile name').press('Enter');
+      await page.waitForTimeout(300);
+      assert.deepEqual(sent, []);
+      assert.equal(await page.getByLabel('Profile name').inputValue(), 'Sam');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a taken profile name is explained beside the field', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    await postJson('/api/profiles', { name: 'Sam', kind: 'adult' });
+    const { page, sent } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      const name = page.getByLabel('Profile name');
+      await assertButtons(page, name, ['Add as Adult', 'Add as Kid'], ['sam'], false);
+      await page.locator('.sheet__error', { hasText: 'already exists' }).waitFor();
+      assert.equal(await name.getAttribute('aria-invalid'), 'true');
+      const described = await name.getAttribute('aria-describedby');
+      assert.match(await page.locator(`[id="${described}"]`).innerText(), /already exists/);
+
+      await name.fill('Samuel');
+      assert.equal(await page.locator('.sheet__error').isVisible(), false, 'the reason goes once the name is usable');
+      assert.equal(await name.getAttribute('aria-invalid'), null);
+      assert.deepEqual(sent, []);
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('a refused profile keeps the form open with the name in it', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      // Added from another device after this page loaded its list.
+      await postJson('/api/profiles', { name: 'Sam', kind: 'adult' });
+      const name = page.getByLabel('Profile name');
+      await name.fill('Sam');
+      await sheetButton(page, 'Add as Adult').click();
+      await page.locator('.toast--error', { hasText: 'already exists' }).waitFor();
+      await page.locator('.sheet__error', { hasText: 'already exists' }).waitFor();
+      assert.equal(await name.inputValue(), 'Sam');
+      assert.equal(await name.evaluate((input) => input === document.activeElement), true, 'ready to correct');
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('a double click sends a form once', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      await page.route('**/api/profiles', async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await route.continue();
+      });
+      await page.getByLabel('Profile name').fill('Sam');
+      await sheetButton(page, 'Add as Adult').dblclick();
+      await sheetButton(page, 'Sam · Adult').waitFor();
+      assert.deepEqual(sent, ['POST /api/profiles']);
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('a form dismissed while sending does not come back or close what replaced it', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Add a profile').click();
+      let answer;
+      const held = new Promise((resolve) => { answer = resolve; });
+      await page.route('**/api/profiles', async (route) => {
+        if (route.request().method() === 'POST') await held;
+        await route.continue();
+      });
+      await page.getByLabel('Profile name').fill('Sam');
+      await sheetButton(page, 'Add as Adult').click();
+      await page.keyboard.press('Escape');
+      await sheetClosed(page);
+      await page.locator('button.profilechip').click();
+      answer();
+      await page.locator('.toast', { hasText: 'Added Sam' }).waitFor();
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('.sheet__title').innerText(), "Who's listening?");
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('a profile can only be renamed to a different, unused name', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    for (const name of ['Sam', 'Mia']) await postJson('/api/profiles', { name, kind: 'adult' });
+    const { page, sent } = await openForForms();
+    try {
+      await openProfiles(page);
+      await sheetButton(page, 'Sam · Adult').click();
+      await sheetButton(page, 'Rename').click();
+      const name = page.getByLabel('Profile name');
+      assert.equal(await name.inputValue(), 'Sam');
+      await assertButtons(page, name, ['Rename'], ['Sam', ' Sam ', '', '   ', 'mia'], false);
+      await assertButtons(page, name, ['Rename'], ['SAM', 'Samuel'], true);
+      await name.press('Enter');
+      await sheetButton(page, 'Samuel · Adult').waitFor();
+      assert.equal(sent.length, 1);
+    } finally {
+      await page.close();
+      await removeProfiles();
+    }
+  });
+
+  test('connecting needs a device address', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      await openSystemItem(page, 'Connect to a device by address');
+      const address = page.getByLabel('Device address');
+      await assertButtons(page, address, ['Connect'], ['', '   ', 'bogus host!', 'http://192.168.1.50', '192.168.1'], false);
+      await address.press('Enter');
+      await assertButtons(page, address, ['Connect'], ['192.168.1.50', 'denon.local'], true);
+      assert.deepEqual(sent, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('the not-connected screen asks with the same form, and dismissing it sends nothing', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms({
+      before: (fresh) => fresh.route('**/api/status', (route) => route.fulfill({ json: { connected: false, mode: 'disconnected', discovered: [] } })),
+    });
+    try {
+      page.on('dialog', (dialog) => dialog.dismiss());
+      await page.getByRole('button', { name: 'Enter an address' }).click();
+      await page.waitForTimeout(300);
+      assert.deepEqual(sent, []);
+      assert.equal(await sheetButton(page, 'Connect').isEnabled(), false);
+      await page.keyboard.press('Escape');
+      await sheetClosed(page);
+      assert.deepEqual(sent, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('signing in needs an email address and a password', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    await postJson('/api/account/sign-out', {});
+    const { page, sent } = await openForForms();
+    try {
+      await openSystemItem(page, 'Sign in to HEOS Account');
+      const email = page.getByLabel('HEOS account email');
+      const password = page.getByLabel('Password');
+      await assertButtons(page, password, ['Sign in'], ['', 'secret'], false);
+      await assertButtons(page, email, ['Sign in'], ['   ', 'sam'], false);
+      await assertButtons(page, email, ['Sign in'], ['demo@heos.local'], true);
+      await assertButtons(page, password, ['Sign in'], [''], false);
+      assert.deepEqual(sent, []);
+
+      // Sent exactly as typed: spaces can be part of a password.
+      await password.fill(' secret ');
+      const request = page.waitForRequest('**/api/account/sign-in');
+      await password.press('Enter');
+      assert.deepEqual((await request).postDataJSON(), { username: 'demo@heos.local', password: ' secret ' });
+      await sheetClosed(page);
+    } finally {
+      await page.close();
+      await postJson('/api/account/sign-in', { username: 'demo@heos.local', password: 'demo' });
+    }
+  });
+
+  test('a password manager filling the fields without events still enables signing in', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    await postJson('/api/account/sign-out', {});
+    const { page } = await openForForms();
+    try {
+      await openSystemItem(page, 'Sign in to HEOS Account');
+      await page.evaluate(() => {
+        document.querySelector('.sheet input[type=email]').value = 'demo@heos.local';
+        document.querySelector('.sheet input[type=password]').value = 'secret';
+      });
+      await page.getByLabel('Password').focus();
+      assert.equal(await sheetButton(page, 'Sign in').isEnabled(), true);
+    } finally {
+      await page.close();
+      await postJson('/api/account/sign-in', { username: 'demo@heos.local', password: 'demo' });
+    }
+  });
+
+  test('a stream needs a complete web address', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      await page.locator('.tab[data-tab="music"]').click();
+      await page.getByText('Play a stream URL').click();
+      const url = page.getByLabel('Stream URL', { exact: true });
+      await assertButtons(page, url, ['Play'], ['', '   ', 'not a url', 'stream.example.com/live.mp3'], false);
+      await page.locator('.sheet__error', { hasText: 'http' }).waitFor();
+      await assertButtons(page, url, ['Play'], ['http://stream.example.com/live.mp3'], true);
+      assert.deepEqual(sent, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a queue cannot be saved as a playlist without a name', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, sent } = await openForForms();
+    try {
+      page.on('dialog', (dialog) => dialog.accept('   '));
+      await playFirstSong(page);
+      await page.locator('.tab[data-tab="now"]').click();
+      await page.getByRole('button', { name: 'Show queue' }).click();
+      const manage = page.locator('#screen-now').getByRole('button', { name: 'Manage' });
+      await until(async () => (await manage.count()) && (await manage.isEnabled()), { message: 'the queue to have a track' });
+      await manage.click();
+      await sheetButton(page, 'Save as playlist').click();
+      const saves = () => sent.filter((entry) => entry.endsWith('/queue/save'));
+      const name = page.getByLabel('Playlist name');
+      await assertButtons(page, name, ['Save'], ['', '   '], false);
+      assert.deepEqual(saves(), []);
+      await name.fill('Dinner');
+      await name.press('Enter');
+      await page.locator('.toast', { hasText: 'Playlist saved' }).waitFor();
+      assert.equal(saves().length, 1);
     } finally {
       await page.close();
     }
