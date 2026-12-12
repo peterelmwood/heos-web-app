@@ -6,7 +6,7 @@ import { icon } from './icons.js';
 import { transport } from './actions.js';
 import { attempt } from './components/toast.js';
 import { connectEvents } from './events.js';
-import { openDevicePicker, connect } from './system.js';
+import { openDevicePicker, promptForHost } from './system.js';
 import { AnnounceView } from './views/announce.js';
 import { MusicView } from './views/music.js';
 import { NowPlayingView } from './views/nowplaying.js';
@@ -191,7 +191,7 @@ class App {
           ),
           h(
             'button.btn.btn--ghost',
-            { type: 'button', onclick: () => connect(prompt('Device IP address') ?? '') },
+            { type: 'button', onclick: () => promptForHost() },
             icon('link'),
             'Enter an address',
           ),

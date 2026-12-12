@@ -995,6 +995,15 @@ input[type='range']::-moz-range-thumb {
   background: var(--bg-hover);
 }
 
+.sheet__item[disabled] {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.sheet__item[disabled]:hover {
+  background: none;
+}
+
 .sheet__item svg {
   width: 20px;
   height: 20px;
@@ -1012,6 +1021,30 @@ input[type='range']::-moz-range-thumb {
 
 .sheet__item--on {
   color: var(--accent);
+}
+
+.sheet__fields {
+  display: grid;
+  gap: 8px;
+  padding: 6px 18px 12px;
+}
+
+.sheet__input {
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  outline: none;
+}
+
+.sheet__input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.sheet__error {
+  font-size: 13px;
+  color: var(--danger);
 }
 
 .sheet__note {

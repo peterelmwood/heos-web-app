@@ -1,4 +1,4 @@
-/** Bottom action sheet, the HEOS app's primary way of offering choices. */
+/** Bottom action sheet, the HEOS app's primary way of offering choices. To ask for input, use `form-sheet.js`. */
 
 import { h, artwork } from '../dom.js';
 import { icon } from '../icons.js';
@@ -45,21 +45,12 @@ export function showSheet({ title, subtitle, image, note, items }) {
       sheet.append(h('div', { style: { height: '1px', background: 'var(--line-soft)', margin: '6px 0' } }));
       continue;
     }
-    const button = h(
-      'button.sheet__item',
-      {
-        type: 'button',
-        class: [item.danger ? 'sheet__item--danger' : '', item.active ? 'sheet__item--on' : ''].filter(Boolean).join(' '),
-        onclick: async () => {
-          closeSheet();
-          await item.onSelect?.();
-        },
-      },
-      item.icon ? icon(item.icon) : h('span', { style: { width: '20px' } }),
-      h('span', null, item.label),
-      item.active ? h('span', { style: { marginLeft: 'auto' } }, icon('check')) : null,
+    sheet.append(
+      sheetButton(item, async () => {
+        closeSheet();
+        await item.onSelect?.();
+      }),
     );
-    sheet.append(button);
   }
 
   scrim.append(sheet);
@@ -68,6 +59,21 @@ export function showSheet({ title, subtitle, image, note, items }) {
   sheet.querySelector('.sheet__item')?.focus?.();
   document.addEventListener('keydown', onKeydown);
   return scrim;
+}
+
+/** One full-width choice in a sheet. */
+export function sheetButton({ label, icon: iconName, danger, active }, onclick) {
+  return h(
+    'button.sheet__item',
+    {
+      type: 'button',
+      class: [danger ? 'sheet__item--danger' : '', active ? 'sheet__item--on' : ''].filter(Boolean).join(' '),
+      onclick,
+    },
+    iconName ? icon(iconName) : h('span', { style: { width: '20px' } }),
+    h('span', null, label),
+    active ? h('span', { style: { marginLeft: 'auto' } }, icon('check')) : null,
+  );
 }
 
 function onKeydown(event) {

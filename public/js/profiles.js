@@ -1,21 +1,13 @@
 /** Who is listening: the profile picker and the grown-up's profile management. */
 
 import { api } from './api.js';
-import { h } from './dom.js';
+import { MAX_PROFILE_NAME, checkProfileName } from './checks.js';
+import { showFormSheet } from './components/form-sheet.js';
 import { showSheet } from './components/sheet.js';
 import { attempt } from './components/toast.js';
 import { isKidProfile, loadProfiles, setProfile, state } from './store.js';
 
 const KIND_LABEL = { adult: 'Adult', kid: 'Kid' };
-
-const inputStyle = {
-  width: '100%',
-  padding: '11px 12px',
-  borderRadius: '10px',
-  background: 'var(--bg-raised)',
-  border: '1px solid var(--line)',
-  outline: 'none',
-};
 
 /** Choose who is listening. Kids can switch, but only grown-ups see "Manage profiles". */
 export function openProfilePicker() {
@@ -70,57 +62,43 @@ function openProfileSheet(profile) {
   });
 }
 
-function nameInput(value = '') {
-  return h('input', {
-    type: 'text',
-    placeholder: 'Name',
-    maxLength: 40,
-    value,
-    'aria-label': 'Profile name',
-    style: inputStyle,
-  });
-}
+const nameField = (others, extra) => ({
+  name: 'name',
+  label: 'Profile name',
+  placeholder: 'Name',
+  maxLength: MAX_PROFILE_NAME,
+  check: (name) => checkProfileName(name, others()),
+  ...extra,
+});
 
 function promptAddProfile() {
-  const input = nameInput();
-  const add = (kind) => async () => {
-    const name = input.value.trim();
-    if (!name) return;
-    await mutate(() => api.createProfile(name, kind), `Added ${name}`);
-    openProfileManager();
-  };
-  const sheet = showSheet({
+  const add = (kind) => ({ name }) => mutate(() => api.createProfile(name, kind), `Added ${name}`);
+  showFormSheet({
     title: 'Add a profile',
     subtitle: 'Kid profiles only see music approved for kids',
-    items: [
-      { label: 'Add as Adult', icon: 'user', onSelect: add('adult') },
-      { label: 'Add as Kid', icon: 'user', onSelect: add('kid') },
+    fields: [nameField(() => state.profiles)],
+    actions: [
+      { label: 'Add as Adult', icon: 'user', submit: add('adult') },
+      { label: 'Add as Kid', icon: 'user', submit: add('kid') },
     ],
+    onDone: openProfileManager,
   });
-  sheet.querySelector('.sheet__grip').after(h('div', { style: { padding: '6px 18px 12px' } }, input));
-  input.focus();
 }
 
 function promptRename(profile) {
-  const input = nameInput(profile.name);
-  const sheet = showSheet({
+  const others = () => state.profiles.filter((other) => other.id !== profile.id);
+  showFormSheet({
     title: 'Rename profile',
     subtitle: profile.name,
-    items: [
-      {
-        label: 'Rename',
-        icon: 'text',
-        onSelect: async () => {
-          const name = input.value.trim();
-          if (name && name !== profile.name) await mutate(() => api.updateProfile(profile.id, { name }));
-          openProfileManager();
-        },
-      },
+    fields: [
+      nameField(others, {
+        value: profile.name,
+        check: (name) => (name === profile.name ? 'That is already the name' : checkProfileName(name, others())),
+      }),
     ],
+    actions: [{ label: 'Rename', icon: 'text', submit: ({ name }) => mutate(() => api.updateProfile(profile.id, { name })) }],
+    onDone: openProfileManager,
   });
-  sheet.querySelector('.sheet__grip').after(h('div', { style: { padding: '6px 18px 12px' } }, input));
-  input.focus();
-  input.select();
 }
 
 function confirmRemove(profile) {

@@ -1,0 +1,121 @@
+/** What counts as a valid form entry: the shared checks, and the API refusing the same bad values. */
+
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+
+import { checkEmail, checkHost, checkNotBlank, checkProfileName, checkStreamUrl } from '../public/js/checks.js';
+import { withServer } from './helpers.js';
+
+const accepts = (check, values) => {
+  for (const value of values) assert.equal(check(value), null, `${JSON.stringify(value)} should be accepted`);
+};
+const refuses = (check, values) => {
+  for (const value of values) {
+    const reason = check(value);
+    assert.ok(typeof reason === 'string' && reason, `${JSON.stringify(value)} should be refused with a reason`);
+  }
+};
+
+/** What an API client can send that no text field can. */
+const NOT_TEXT = [undefined, null, 42, {}, ['a']];
+
+describe('form checks', () => {
+  test('required text is refused when it is missing, empty or only spaces', () => {
+    accepts(checkNotBlank, ['Dinner', '  Dinner  ', '0']);
+    refuses(checkNotBlank, ['', '   ', '\t\n', ...NOT_TEXT]);
+  });
+
+  test('a profile name is refused when blank, over 40 characters, or taken in any letter case', () => {
+    const check = (name) => checkProfileName(name, [{ id: '1', name: 'Sam' }]);
+    accepts(check, ['Mia', 'Samantha', 'x'.repeat(40), `  ${'x'.repeat(40)}  `]);
+    refuses(check, ['', '   ', 'x'.repeat(41), 'Sam', 'sAM', '  sam ']);
+  });
+
+  test('a device address may be an IPv4 address, an IPv6 address or a hostname', () => {
+    accepts(checkHost, ['192.168.1.50', ' 192.168.1.50 ', 'denon', 'living-room.local', 'heos_kitchen', 'fe80::1', '127.0.0.1']);
+  });
+
+  test('a device address is refused when malformed, or when it carries a scheme, port or path', () => {
+    refuses(checkHost, [
+      '', '   ', '192.168.1', '192.168.1.256', '1.2.3.4.5', 'bogus host!', 'http://192.168.1.50',
+      '192.168.1.50:1255', '192.168.1.50/', '-denon', 'denon..local', 'x'.repeat(64), ...NOT_TEXT,
+    ]);
+  });
+
+  test('a stream address must be a complete http or https URL', () => {
+    accepts(checkStreamUrl, ['http://stream.example.com/live.mp3', ' https://example.com/a?b=c ', 'http://192.168.1.2:8000/x']);
+    refuses(checkStreamUrl, [
+      '', '   ', 'not a url', 'stream.example.com/live.mp3', 'http://', 'http:example.com', 'ftp://example.com/a.mp3',
+      'javascript:alert(1)', 'file:///etc/passwd', 'http://a b/c', ...NOT_TEXT,
+    ]);
+  });
+
+  test('a HEOS account must look like an email address', () => {
+    accepts(checkEmail, ['sam@example.com', ' sam+heos@example.co.uk ']);
+    refuses(checkEmail, ['', '   ', 'sam', 'sam@', '@example.com', 'sam@exa mple.com', 'a@b@c', ...NOT_TEXT]);
+  });
+});
+
+describe('the API refuses what the forms refuse', () => {
+  let baseUrl;
+  let release;
+  let server;
+  before(async () => {
+    await new Promise((resolve, reject) => {
+      server = withServer({ port: 3441 }, (context) => {
+        baseUrl = context.baseUrl;
+        resolve();
+        return new Promise((done) => { release = done; });
+      });
+      server.catch(reject);
+    });
+  });
+  after(async () => {
+    release?.();
+    await server;
+  });
+
+  const post = async (url, body) => {
+    const response = await fetch(`${baseUrl}/api${url}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  /** Refused by our own check: an `eid` would mean the bad value had reached the device. */
+  const refused = async (url, body) => {
+    const result = await post(url, body);
+    const sent = `${url} ${JSON.stringify(body)}`;
+    assert.equal(result.status, 400, sent);
+    assert.ok(result.body.error, `${sent} should explain itself`);
+    assert.equal(result.body.eid, undefined, `${sent} should not reach the device`);
+  };
+  const firstPid = async () => (await (await fetch(`${baseUrl}/api/players`)).json()).players[0].pid;
+
+  test('a playlist cannot be saved without a name', async () => {
+    const pid = await firstPid();
+    for (const body of [{}, { name: '' }, { name: '   ' }, { name: 7 }]) await refused(`/players/${pid}/queue/save`, body);
+    assert.equal((await post(`/players/${pid}/queue/save`, { name: 'Dinner' })).status, 200);
+  });
+
+  test('a playlist cannot be renamed to nothing', async () => {
+    for (const body of [{ cid: 'x' }, { cid: 'x', name: '  ' }]) await refused('/playlists/rename', body);
+  });
+
+  test('a stream address that is not a web address is refused', async () => {
+    const pid = await firstPid();
+    for (const url of [undefined, '   ', 'not a url', 'ftp://example.com/a.mp3']) await refused('/play-url', { pid, url });
+  });
+
+  test('a malformed device address is refused and the current connection is kept', async () => {
+    for (const host of [undefined, '', '   ', 'bogus host!', 'http://192.168.1.50', 5]) await refused('/connect', { host });
+    assert.equal((await (await fetch(`${baseUrl}/api/status`)).json()).connected, true);
+  });
+
+  test('sign-in is refused without an email address and a password', async () => {
+    for (const body of [{}, { username: 'sam', password: 'x' }, { username: '  ', password: 'x' }, { username: 'sam@example.com', password: '' }]) {
+      await refused('/account/sign-in', body);
+    }
+  });
+});
