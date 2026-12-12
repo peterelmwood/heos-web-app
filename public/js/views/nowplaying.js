@@ -7,6 +7,8 @@ import { api } from '../api.js';
 import { artwork, debounce, fill, formatTime, h, listNote } from '../dom.js';
 import { icon } from '../icons.js';
 import { bindVolumeSlider, chooseRoom, transport } from '../actions.js';
+import { checkNotBlank } from '../checks.js';
+import { showFormSheet } from '../components/form-sheet.js';
 import { showSheet } from '../components/sheet.js';
 import { attempt } from '../components/toast.js';
 import {
@@ -20,6 +22,20 @@ import {
   store,
   targetPlayer,
 } from '../store.js';
+
+function promptSaveQueue(pid) {
+  showFormSheet({
+    title: 'Save as playlist',
+    fields: [{ name: 'name', label: 'Playlist name', check: checkNotBlank }],
+    actions: [
+      {
+        label: 'Save',
+        icon: 'star',
+        submit: ({ name }) => attempt(() => api.saveQueue(controlPid(pid), name), { success: 'Playlist saved' }),
+      },
+    ],
+  });
+}
 
 export class NowPlayingView {
   constructor() {
@@ -270,10 +286,7 @@ export class NowPlayingView {
                   {
                     label: 'Save as playlist',
                     icon: 'star',
-                    onSelect: async () => {
-                      const name = prompt('Playlist name');
-                      if (name) await attempt(() => api.saveQueue(controlPid(player.pid), name), { success: 'Playlist saved' });
-                    },
+                    onSelect: () => promptSaveQueue(player.pid),
                   },
                   {
                     label: 'Clear queue',

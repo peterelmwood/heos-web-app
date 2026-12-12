@@ -8,8 +8,9 @@
 import { api } from '../api.js';
 import { artwork, debounce, fill, h, listNote } from '../dom.js';
 import { icon } from '../icons.js';
+import { checkStreamUrl } from '../checks.js';
 import { chooseRoom, describeType, openItemActions, playItem } from '../actions.js';
-import { showSheet } from '../components/sheet.js';
+import { showFormSheet } from '../components/form-sheet.js';
 import { attempt } from '../components/toast.js';
 import { openProfilePicker } from '../profiles.js';
 import { currentProfile, isKidProfile, setTab, state, store, targetPlayer } from '../store.js';
@@ -632,37 +633,26 @@ export class MusicView {
   }
 
   promptForUrl() {
-    const input = h('input', {
-      type: 'url',
-      placeholder: 'http://stream.example.com/live.mp3',
-      style: {
-        width: '100%',
-        padding: '11px 12px',
-        borderRadius: '10px',
-        background: 'var(--bg-raised)',
-        border: '1px solid var(--line)',
-        outline: 'none',
-      },
-    });
-    const sheet = showSheet({
+    showFormSheet({
       title: 'Play a stream URL',
       subtitle: targetPlayer()?.name ?? '',
-      items: [
+      fields: [
+        { name: 'url', label: 'Stream URL', type: 'url', placeholder: 'http://stream.example.com/live.mp3', check: checkStreamUrl },
+      ],
+      actions: [
         {
           label: 'Play',
           icon: 'play',
-          onSelect: async () => {
-            const player = targetPlayer();
-            if (!player || !input.value.trim()) return;
-            await attempt(() => api.playUrl(player.pid, input.value.trim()), { success: 'Streaming URL' });
-            setTab('now');
-          },
+          submit: ({ url }) =>
+            attempt(() => {
+              const player = targetPlayer();
+              if (!player) throw new Error('Choose a room first');
+              return api.playUrl(player.pid, url);
+            }, { success: 'Streaming URL' }),
         },
       ],
+      onDone: () => setTab('now'),
     });
-    const head = sheet.querySelector('.sheet__grip');
-    head.after(h('div', { style: { padding: '6px 18px 12px' } }, input));
-    input.focus();
   }
 }
 

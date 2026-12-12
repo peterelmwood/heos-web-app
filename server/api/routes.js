@@ -13,6 +13,8 @@ import { ADD_CRITERIA, SOURCE_IDS } from '../heos/protocol.js';
 import { content } from '../content/index.js';
 import { isKid } from './profiles.js';
 import { KID_PLAY_WAIT_MS, checkWithin, playForKid, presentList } from './kids.js';
+// Shared with the browser's forms, so the two cannot disagree about what is valid.
+import { checkEmail, checkHost, checkNotBlank, checkStreamUrl } from '../../public/js/checks.js';
 
 const asInt = (value, fallback) => {
   const parsed = Number.parseInt(value, 10);
@@ -33,6 +35,12 @@ const requirePid = (value) => {
     throw error;
   }
   return pid;
+};
+
+/** Answer 400 and return true when `reason` says a value is not usable; `null` means it is. */
+const refuse = (res, reason) => {
+  if (reason) res.status(400).json({ error: reason });
+  return Boolean(reason);
 };
 
 /** How long a kid's Play waits for catalogue checks; `HEOS_KID_PLAY_WAIT_MS` shortens it for tests. */
@@ -70,21 +78,15 @@ export function createApiRouter() {
 
   router.post('/connect', route(async (req, res) => {
     const { host, port } = req.body ?? {};
-    if (!host) {
-      res.status(400).json({ error: 'A host is required' });
-      return;
-    }
-    const status = await manager.connectTo(host, { port: asInt(port, undefined), mode: 'device' });
+    if (refuse(res, checkHost(host))) return;
+    const status = await manager.connectTo(host.trim(), { port: asInt(port, undefined), mode: 'device' });
     res.json(status);
   }));
 
   router.post('/account/sign-in', route(async (req, res) => {
     const { username, password } = req.body ?? {};
-    if (!username || !password) {
-      res.status(400).json({ error: 'A username and password are required' });
-      return;
-    }
-    const user = await manager.require().signIn(username, password);
+    if (refuse(res, checkEmail(username) ?? (password ? null : 'A password is required'))) return;
+    const user = await manager.require().signIn(username.trim(), password);
     res.json({ account: user });
   }));
 
@@ -201,7 +203,10 @@ export function createApiRouter() {
   }));
 
   router.post('/players/:pid/queue/save', route(async (req, res) => {
-    await manager.require().saveQueue(requirePid(req.params.pid), req.body?.name);
+    const pid = requirePid(req.params.pid);
+    const { name } = req.body ?? {};
+    if (refuse(res, checkNotBlank(name))) return;
+    await manager.require().saveQueue(pid, name.trim());
     res.json({ ok: true });
   }));
 
@@ -278,15 +283,12 @@ export function createApiRouter() {
 
   router.post('/play-url', route(async (req, res) => {
     const { pid, url } = req.body ?? {};
-    if (!pid || !url) {
-      res.status(400).json({ error: 'pid and url are required' });
-      return;
-    }
+    if (refuse(res, pid ? checkStreamUrl(url) : 'pid is required')) return;
     if (isKid(req)) {
       res.status(403).json({ error: 'Not available on this profile' });
       return;
     }
-    await manager.require().playUrl(pid, url);
+    await manager.require().playUrl(pid, url.trim());
     res.json({ ok: true });
   }));
 
@@ -303,7 +305,8 @@ export function createApiRouter() {
 
   router.post('/playlists/rename', route(async (req, res) => {
     const { sid = SOURCE_IDS.PLAYLISTS, cid, name } = req.body ?? {};
-    await manager.require().renamePlaylist({ sid, cid, name });
+    if (refuse(res, checkNotBlank(name))) return;
+    await manager.require().renamePlaylist({ sid, cid, name: name.trim() });
     res.json({ ok: true });
   }));
 
