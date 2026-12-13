@@ -668,22 +668,27 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
     try {
       await page.locator('.tab[data-tab="announce"]').click();
       const patio = page.getByRole('checkbox', { name: /Patio/ });
+      const patioKey = await patio.getAttribute('data-key');
+      // Asked of the page in one step. Finding the control first and then
+      // comparing it fails whenever a device event redraws the list in between,
+      // although focus was handed on correctly.
+      const focusedKey = () => page.evaluate(() => document.activeElement?.dataset.key);
       await patio.focus();
 
       // Toggling redraws the list. Focus has to land on the new copy of the
       // same room, or each press would strand a keyboard user.
       await page.keyboard.press('Space');
       assert.equal(await patio.getAttribute('aria-checked'), 'true');
-      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), patioKey);
       await page.keyboard.press('Space');
       assert.equal(await patio.getAttribute('aria-checked'), 'false');
-      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), patioKey);
 
       const resume = page.getByRole('switch', { name: /Resume music afterwards/ });
       await resume.focus();
       await page.keyboard.press('Enter');
       assert.equal(await resume.getAttribute('aria-checked'), 'false');
-      assert.equal(await resume.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), 'resume');
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
