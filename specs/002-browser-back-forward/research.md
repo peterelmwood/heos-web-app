@@ -57,6 +57,10 @@ neither list has it, show the source list. If a lookup fails, keep the address a
 again, because a failure does not prove the source is gone. Skip the check when the entry already has a
 saved chain. Once the chain is built, save it in the current entry without adding one.
 
+**Corrected on a real receiver**: a Denon AVR-S970H lists these entries with only a name, an image, a type
+and a `sid`. It leaves out `container`, so the app showed them as rows that could not be opened. The server
+now treats such an entry as a source that opens, and the simulator answers in the same way.
+
 **Rationale**: on real systems a media server has its own `sid`, listed only inside Local Music.
 `server/content/headstart.js` L105-112 already handles this. The rule in issue #12 (redirect when the
 source is not in the list) would have rejected those addresses. The simulator does not nest sources, so

@@ -777,13 +777,18 @@ export class MockHeosDevice extends EventEmitter {
           [{ browse: [{ id: '20', name: 'Remove from HEOS Favorites' }] }],
         );
       case SOURCE_IDS.AUX_INPUT:
-        return this.#browseResult(attrs, this.#browseInputs(cid));
+        return this.#browseResult(attrs, this.#inputOwners());
       case SOURCE_IDS.TUNEIN:
         return this.#browseResult(attrs, this.#browseTuneIn(cid), [
           { browse: [{ id: '19', name: 'Add to HEOS Favorites' }] },
         ]);
-      default:
-        throw INVALID_ID(`Source ${attrs.sid} is not available`);
+      default: {
+        if (!this.players.has(sid)) throw INVALID_ID(`Source ${attrs.sid} is not available`);
+        const result = this.#browseResult(attrs, this.#browseInputs());
+        // A Denon AVR-S970H counts inputs it does not list.
+        result.message.count += 5;
+        return result;
+      }
     }
   }
 
@@ -874,29 +879,24 @@ export class MockHeosDevice extends EventEmitter {
       .filter(Boolean);
   }
 
-  #browseInputs(cid) {
-    if (!cid) {
-      return [...this.players.values()].map((player) =>
-        containerItem({
-          name: player.info.name,
-          cid: `inputs:${player.info.pid}`,
-          image: art(player.info.name),
-          type: 'heos_server',
-          playable: 'no',
-        }),
-      );
-    }
-    const pid = Number(cid.split(':')[1]);
-    this.#player(pid);
+  /** Each device is a source of its own, as on a Denon AVR-S970H: its id is the player's, and `container` is missing. */
+  #inputOwners() {
+    return [...this.players.values()].map(({ info }) => ({
+      name: info.name,
+      image_url: art(info.name),
+      type: 'heos_service',
+      sid: info.pid,
+    }));
+  }
+
+  #browseInputs() {
     return inputs.map((input) => ({
       container: 'no',
       playable: 'yes',
-      type: 'media_input',
+      type: 'station',
       name: input.split('/')[1].replaceAll('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
       image_url: art(input),
       mid: input,
-      sid: String(SOURCE_IDS.AUX_INPUT),
-      cid: String(pid),
     }));
   }
 

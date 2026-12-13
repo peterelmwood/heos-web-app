@@ -631,15 +631,18 @@ export class MusicView {
               'Add to Queue',
             )
           : null,
-        h(
-          'button.btn.btn--ghost',
-          {
-            type: 'button',
-            'aria-label': 'More options',
-            onclick: () => openItemActions(item, { containerCid: level.cid }),
-          },
-          icon('more'),
-        ),
+        // A server or device is only a place to look in: there is nothing to play or queue.
+        item.cid
+          ? h(
+              'button.btn.btn--ghost',
+              {
+                type: 'button',
+                'aria-label': 'More options',
+                onclick: () => openItemActions(item, { containerCid: level.cid }),
+              },
+              icon('more'),
+            )
+          : null,
       ),
     );
   }
@@ -695,7 +698,7 @@ export class MusicView {
           : null,
         h('span', { class: 'row__eq' }),
         isContainer ? icon('chevron') : null,
-        item.playable || isContainer
+        item.playable || (isContainer && item.cid)
           ? h(
               'button.iconbtn',
               {

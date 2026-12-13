@@ -1826,6 +1826,37 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
     assert.deepEqual(errors, []);
   });
 
+  scenario("a device's inputs can be opened, reloaded, linked to and played", async ({ open }) => {
+    const { page, errors, requests } = await open('/');
+    await openLevel(page, 'AUX Input');
+    await page.locator('#screen-music .rows .row').first().waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Options for Study' }).count(), 0, 'a device cannot be queued or played');
+    await openLevel(page, 'Study');
+    const address = '/music/-400641054';
+    const row = 'Aux In 1';
+    await assertAt(page, address, { level: 'Study', row });
+    assert.equal(await page.getByText(/more/i).count(), 0, 'nothing more to load');
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertAt(page, address, { level: 'Study', row });
+    await page.goBack();
+    await assertAt(page, '/music/1027', { level: 'AUX Input', row: 'Study' });
+
+    const { page: linked } = await open(address);
+    await assertAt(linked, address, { level: 'Study', row });
+    await upArrow(linked).click();
+    await assertAt(linked, '/music/1027', { level: 'AUX Input' });
+    assert.deepEqual(commands(requests), []);
+
+    await page.goForward();
+    await assertAt(page, address, { level: 'Study', row });
+    const played = page.waitForRequest('**/api/play');
+    await page.locator('#screen-music .rows .row', { hasText: row }).click();
+    const { input, cid } = (await played).postDataJSON();
+    assert.deepEqual({ input, cid }, { input: 'inputs/aux_in_1', cid: '-400641054' });
+    await page.locator('.toast', { hasText: `Playing ${row}` }).waitFor();
+    assert.deepEqual(errors, []);
+  });
+
   scenario('an unknown address or source opens the source list without adding an entry', async ({ open }) => {
     for (const address of ['/nonsense', '/music/abc', '/music/999999', '/music/999999?cid=x']) {
       const { page, errors } = await open(address, { before: (fresh) => fresh.goto('about:blank') });

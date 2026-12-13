@@ -31,22 +31,29 @@ function normaliseSource(raw) {
 
 function normaliseBrowseItem(raw, sid) {
   const itemSid = num(raw.sid) ?? sid;
+  // Media servers and devices with inputs are sources listed inside another source. They come with an id of
+  // their own and nothing else: no `container`, `cid` or `mid`.
+  const isNestedSource = raw.container === undefined && raw.sid !== undefined && !raw.cid && !raw.mid;
+  // A device lists its inputs as stations, but they are played with `play_input`. Elsewhere, such as in Favorites,
+  // an input really is a saved station.
+  const isDeviceInput = !Object.values(SOURCE_IDS).includes(itemSid) && String(raw.mid ?? '').startsWith('inputs/');
+  const isInput = isDeviceInput || raw.type === 'media_input' || raw.type === 'input';
   return {
     // A stable key for list rendering; media ids are only unique per container.
     key: [itemSid, raw.cid, raw.mid, raw.name].filter(Boolean).join('|'),
     name: raw.name,
     image: raw.image_url || null,
-    type: raw.type ?? (yes(raw.container) ? 'container' : 'song'),
-    container: yes(raw.container),
+    type: isInput ? 'media_input' : raw.type ?? (yes(raw.container) ? 'container' : 'song'),
+    container: isNestedSource || yes(raw.container),
     playable: yes(raw.playable),
     sid: itemSid,
-    cid: raw.cid ?? undefined,
+    // For a device's input: the player it belongs to, whose id is also the id of the source that lists it.
+    cid: raw.cid ?? (isDeviceInput ? String(itemSid) : undefined),
     mid: raw.mid ?? undefined,
     artist: raw.artist ?? undefined,
     album: raw.album ?? undefined,
     albumId: raw.album_id ?? undefined,
-    // Present on AUX/input entries and HEOS service roots.
-    playableInput: raw.type === 'media_input' || raw.type === 'input',
+    playableInput: isInput,
   };
 }
 
@@ -327,14 +334,16 @@ export class HeosClient extends EventEmitter {
         ? undefined
         : `${start},${start + count - 1}`,
     });
+    const items = (response.payload ?? []).map((item) => normaliseBrowseItem(item, Number(sid)));
     return {
       sid: Number(sid),
       cid,
-      items: (response.payload ?? []).map((item) => normaliseBrowseItem(item, Number(sid))),
+      items,
       options: flattenOptions(response.options),
       start,
-      returned: num(response.message.returned) ?? (response.payload ?? []).length,
-      total: num(response.message.count),
+      returned: num(response.message.returned) ?? items.length,
+      // A receiver counts inputs it does not list, and answers a request for the rest with the same ones again.
+      total: items.some((item) => item.playableInput) ? start + items.length : num(response.message.count),
     };
   }
 
@@ -430,7 +439,9 @@ export class HeosClient extends EventEmitter {
 
   /** Play a physical input, e.g. `inputs/aux_in_1`. */
   async playInput({ pid, input, sourcePid }) {
-    await this.connection.send('browse/play_input', { pid, input, spid: sourcePid });
+    // `spid` is only for an input that belongs to another player.
+    const spid = Number(sourcePid ?? pid) === Number(pid) ? undefined : sourcePid;
+    await this.connection.send('browse/play_input', { pid, input, spid });
     this.inputSources.set(Number(pid), { input, sourcePid: Number(sourcePid ?? pid) });
   }
 
