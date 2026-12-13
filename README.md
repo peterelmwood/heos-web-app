@@ -207,7 +207,9 @@ placeholder is never used for real speakers.
 - **Diagnosing a speaker.** With `HEOS_ANNOUNCE_DEBUG=1` the server logs a timestamped line for each
   step of each announcement — the clip and its length, the play request, every state the speaker
   reports, how the wait ended, and what was restored — prefixed `[announce]`. The message text is
-  never logged.
+  never logged. To make a test announcement from a terminal, run
+  `node scripts/play-test-audio.mjs --help`: it plays a sentence or a steady tone in one room
+  through a running copy of this app, and prints how the announcement went.
 - **Kid profiles check song titles online.** Titles are checked online only when a kid profile
   exists. To tell whether a song is explicit, the song's title, artist and album — never a profile
   name — are sent to Deezer's and Apple's public catalogues. Set `HEOS_CONTENT_CHECK=none` to send

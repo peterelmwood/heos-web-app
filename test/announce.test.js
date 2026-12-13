@@ -1091,6 +1091,7 @@ describe('announcer when the speaker misbehaves', () => {
       const result = await h.announce({ pids: [pid], volume: 60 });
       h.manager.dropEvent = () => false;
       assert.equal(result.phase, 'done');
+      assert.equal(result.targets[0].outcome, 'timeout', 'the room is restored, but nobody saw the clip end');
       assert.equal((await h.client.getPlayerState(pid)).volume, 15);
     } finally {
       await h.close();
@@ -1204,6 +1205,8 @@ describe('announcer when the speaker misbehaves', () => {
       assert.equal(result.targets[0].status, 'done');
       assert.equal(result.targets[0].error, null);
       assert.ok(lines.some((line) => line.endsWith(` ${pid} outcome outcome=ended`)), lines.join('\n'));
+      // How the clip ended is published too: "done" alone does not say it was heard.
+      assert.equal(result.targets[0].outcome, 'ended');
       assert.equal((await h.client.getPlayerState(pid)).volume, 20);
     } finally {
       await h.close();

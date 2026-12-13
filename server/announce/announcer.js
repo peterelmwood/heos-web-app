@@ -317,10 +317,19 @@ export class Announcer extends EventEmitter {
   }
 
   #publish(state) {
-    // Listeners get a copy without the private snapshot data.
+    // Listeners get a copy without the private snapshot data. `outcome` says how
+    // the wait for the clip ended (null until then): a room is "done" once it
+    // has been put back, whether or not the clip was seen to play through.
     this.current = {
       ...state,
-      targets: state.targets.map(({ pid, name, rooms, status, error }) => ({ pid, name, rooms, status, error })),
+      targets: state.targets.map(({ pid, name, rooms, status, error, outcome = null }) => ({
+        pid,
+        name,
+        rooms,
+        status,
+        error,
+        outcome,
+      })),
     };
     this.emit('update', this.current);
   }
