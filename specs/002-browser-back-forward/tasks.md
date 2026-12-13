@@ -158,7 +158,7 @@ existing helpers `openApp`, `openLevel`, `openRow` and `settle`.
 - [X] T033 [P] Update `README.md`: addresses and Back/Forward in the Music section, `router.js` and `levels.js` in the file layout, and `router.test.js` in the tests section
 - [X] T034 Run `npm test` and compare with the baseline: 33 browser tests passing, and on Windows only the symlink test failing
 - [X] T035 Walk through quickstart.md steps 1-8 in a browser against the simulator
-- [ ] T036 List quickstart.md steps 9-12 in the pull request as checks for the owner to do on a phone and real speakers
+- [x] T036 List quickstart.md steps 9-12 in the pull request as checks for the owner to do on a phone and real speakers
 
 ---
 
