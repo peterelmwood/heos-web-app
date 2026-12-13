@@ -2,8 +2,8 @@
  * REST surface for announcements.
  *
  *   GET    /api/announce               capabilities + the announcement in flight
- *   POST   /api/announce               {text, pids, volume, resume}  → speak it
- *   POST   /api/announce/audio?pids=…  raw audio body                → play it
+ *   POST   /api/announce               {text, voice, pids, volume, resume}  → speak it
+ *   POST   /api/announce/audio?pids=…  raw audio body                       → play it
  *   DELETE /api/announce               stop and restore every room
  *   GET    /api/announce/clips/:name   the audio itself — fetched by speakers
  */
@@ -34,9 +34,10 @@ export function createAnnounceRouter(announcer, clips) {
   }));
 
   router.post('/', route(async (req, res) => {
-    const { text, pids, volume, resume } = req.body ?? {};
+    const { text, voice, pids, volume, resume } = req.body ?? {};
     const announcement = await announcer.announceText({
       text,
+      voice,
       pids: asPids(pids),
       volume,
       resume: asFlag(resume, true),

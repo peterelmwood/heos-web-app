@@ -32,7 +32,12 @@ const timings = Object.fromEntries(
 export const announcer = new Announcer({
   manager,
   clips,
-  tts: new Tts({ preference: config.tts.engine, command: config.tts.command, voice: config.tts.voice }),
+  tts: new Tts({
+    preference: config.tts.engine,
+    command: config.tts.command,
+    voice: config.tts.voice,
+    voices: config.tts.voices,
+  }),
   getBaseUrl: speakerFacingOrigin,
   isSimulated: () => manager.mode === 'mock',
   timings,

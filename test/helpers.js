@@ -2,10 +2,12 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { encodeWav } from '../server/announce/wav.js';
 
 export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -69,6 +71,32 @@ export async function withServer({ entry = path.join(projectRoot, 'server/index.
     await exited;
     if (ownDataDir) await rm(ownDataDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * A speech command (`HEOS_TTS_COMMAND`) that writes a short silent WAV, and
+ * notes which voice it was asked for.
+ *
+ * @returns {Promise<{command: string, spokenBy: () => Promise<string>, dispose: () => Promise<void>}>}
+ *   `spokenBy` gives the last voice asked for, or "(none)" if none was named
+ */
+export async function stubSpeech() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'heos-tts-stub-'));
+  const note = path.join(dir, 'voice.txt');
+  const audio = path.join(dir, 'voice.wav');
+  const script = path.join(dir, 'engine.mjs');
+  await writeFile(audio, encodeWav(new Int16Array(3200), 8000));
+  await writeFile(
+    script,
+    `import { copyFileSync, writeFileSync } from 'node:fs';
+     writeFileSync(${JSON.stringify(note)}, process.env.HEOS_TTS_VOICE || '(none)');
+     copyFileSync(${JSON.stringify(audio)}, process.env.HEOS_TTS_OUTPUT);`,
+  );
+  return {
+    command: `"${process.execPath}" "${script}"`,
+    spokenBy: () => readFile(note, 'utf8'),
+    dispose: () => rm(dir, { recursive: true, force: true }),
+  };
 }
 
 /**

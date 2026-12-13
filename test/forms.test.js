@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 
-import { checkEmail, checkHost, checkNotBlank, checkProfileName, checkStreamUrl } from '../public/js/checks.js';
-import { withServer } from './helpers.js';
+import { checkEmail, checkHost, checkNotBlank, checkProfileName, checkStreamUrl, checkVoice } from '../public/js/checks.js';
+import { stubSpeech, until, withServer } from './helpers.js';
 
 const accepts = (check, values) => {
   for (const value of values) assert.equal(check(value), null, `${JSON.stringify(value)} should be accepted`);
@@ -53,6 +53,13 @@ describe('form checks', () => {
   test('a HEOS account must look like an email address', () => {
     accepts(checkEmail, ['sam@example.com', ' sam+heos@example.co.uk ']);
     refuses(checkEmail, ['', '   ', 'sam', 'sam@', '@example.com', 'sam@exa mple.com', 'a@b@c', ...NOT_TEXT]);
+  });
+
+  test('a voice must be one of those offered, and leaving it out means the default', () => {
+    const check = (value) => checkVoice(value, [{ id: 'amy', label: 'Amy' }, { id: 'joe', label: 'Joe' }]);
+    accepts(check, [undefined, null, '', '   ', 'amy', ' joe ']);
+    refuses(check, ['Amy', 'bob', 'amy; reboot', 0, false, 42, {}, ['amy']]);
+    refuses((value) => checkVoice(value, []), ['amy']);
   });
 });
 
@@ -117,5 +124,61 @@ describe('the API refuses what the forms refuse', () => {
     for (const body of [{}, { username: 'sam', password: 'x' }, { username: '  ', password: 'x' }, { username: 'sam@example.com', password: '' }]) {
       await refused('/account/sign-in', body);
     }
+  });
+});
+
+describe('the API and the announcement voice', () => {
+  let stub;
+  before(async () => {
+    stub = await stubSpeech();
+  });
+  after(() => stub.dispose());
+
+  test('an offered voice is used, a blank one means the default, and anything else is refused', async () => {
+    const env = {
+      HEOS_TTS_ENGINE: 'command',
+      HEOS_TTS_COMMAND: stub.command,
+      HEOS_TTS_VOICE: 'amy',
+      HEOS_TTS_VOICES: 'amy=Amy,joe=Joe (deep)',
+      HEOS_ANNOUNCE_LEAD_MS: '0',
+      HEOS_ANNOUNCE_TAIL_MS: '0',
+    };
+    await withServer({ port: 3442, env }, async ({ baseUrl }) => {
+      const status = async () => (await fetch(`${baseUrl}/api/announce`)).json();
+      const { speech } = (await status()).capabilities;
+      assert.deepEqual(speech.voices, [
+        { id: 'amy', label: 'Amy' },
+        { id: 'joe', label: 'Joe (deep)' },
+      ]);
+      assert.equal(speech.defaultVoice, 'amy');
+
+      const { players } = await (await fetch(`${baseUrl}/api/players`)).json();
+      const announce = (extra) =>
+        fetch(`${baseUrl}/api/announce`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: 'Dinner is ready', pids: [players[0].pid], ...extra }),
+        });
+
+      for (const voice of ['bob', 'Amy', 'amy; reboot', 42, false, {}, ['amy']]) {
+        const response = await announce({ voice });
+        assert.equal(response.status, 400, JSON.stringify(voice));
+        assert.match((await response.json()).error, /voice/i);
+      }
+      assert.equal((await status()).current, null, 'a refused voice must not start an announcement');
+
+      for (const [extra, expected] of [
+        [{ voice: 'joe' }, 'joe'],
+        [{ voice: ' joe ' }, 'joe'],
+        [{}, 'amy'],
+        [{ voice: null }, 'amy'],
+        [{ voice: '' }, 'amy'],
+      ]) {
+        const response = await announce(extra);
+        assert.equal(response.status, 202, JSON.stringify(extra));
+        assert.equal(await stub.spokenBy(), expected, JSON.stringify(extra));
+        await until(async () => (await status()).current.phase === 'done', { message: 'the announcement to finish', timeout: 15_000 });
+      }
+    });
   });
 });

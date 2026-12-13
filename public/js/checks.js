@@ -60,3 +60,17 @@ export function checkEmail(value) {
   if (!email) return 'Enter your email address';
   return /^[^\s@]+@[^\s@]+$/.test(email) ? null : 'Enter a full email address';
 }
+
+/**
+ * The voice for a typed announcement. Optional: leaving it out or blank means
+ * the server's default voice.
+ *
+ * @param {{id: string}[]} voices the voices the server offers
+ */
+export function checkVoice(value, voices) {
+  if (value === undefined || value === null) return null;
+  const reason = 'That voice is not available. Choose another one.';
+  if (typeof value !== 'string') return reason;
+  const id = trimmed(value);
+  return !id || voices.some((voice) => voice.id === id) ? null : reason;
+}
