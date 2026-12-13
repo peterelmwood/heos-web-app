@@ -1133,6 +1133,8 @@ input[type='range']::-moz-range-thumb {
 
 .announce__composer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 8px;
   min-height: 118px;
   align-content: start;
@@ -1168,6 +1170,37 @@ input[type='range']::-moz-range-thumb {
 .announce__count {
   font-variant-numeric: tabular-nums;
   flex: none;
+}
+
+.announce__voice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  color: var(--text-dim);
+}
+
+.announce__voice[hidden] {
+  display: none;
+}
+
+.announce__voice select {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  color: var(--text);
+  /* Below 16px, iOS zooms the page when the menu is opened. */
+  font-size: 16px;
+  text-overflow: ellipsis;
+  outline: none;
+}
+
+.announce__voice select:focus-visible {
+  border-color: var(--accent);
 }
 
 .announce__note {

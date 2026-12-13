@@ -33,6 +33,32 @@ export function parseMsSetting(raw, name) {
   return undefined;
 }
 
+/**
+ * Read `HEOS_TTS_VOICES`: the voices to offer, as `id=Label,id=Label`.
+ *
+ * A voice without a label goes by its id. An entry that cannot be used is
+ * dropped with a warning, so a typo in the service file costs one voice and
+ * not the server.
+ *
+ * @param {string|undefined} raw
+ * @returns {import('./announce/voices.js').Voice[] | null} null when no voices are set
+ */
+export function parseVoicesSetting(raw) {
+  const byId = new Map();
+  for (const entry of (raw ?? '').split(',').map((part) => part.trim())) {
+    if (!entry) continue;
+    const split = entry.indexOf('=');
+    const id = (split < 0 ? entry : entry.slice(0, split)).trim();
+    const label = split < 0 ? '' : entry.slice(split + 1).trim();
+    if (!id || byId.has(id)) {
+      console.warn(`[heos] Ignoring ${JSON.stringify(entry)} in HEOS_TTS_VOICES: ${id ? 'that voice is already listed' : 'it names no voice'}`);
+    } else {
+      byId.set(id, { id, label: label || id });
+    }
+  }
+  return byId.size ? [...byId.values()] : null;
+}
+
 export const config = {
   /** HTTP port for the web UI and REST API. */
   port: Number(process.env.PORT ?? 3000),
@@ -58,7 +84,10 @@ export const config = {
     engine: (process.env.HEOS_TTS_ENGINE || 'auto').toLowerCase(),
     /** Shell command that reads $HEOS_TTS_TEXT_FILE and writes a WAV to $HEOS_TTS_OUTPUT. */
     command: process.env.HEOS_TTS_COMMAND || null,
+    /** The voice used unless another is chosen; the engine's own default when unset. */
     voice: process.env.HEOS_TTS_VOICE || null,
+    /** The voices to choose from, or null to ask the engine. */
+    voices: parseVoicesSetting(process.env.HEOS_TTS_VOICES),
   },
   /** Announcement playback. Unset values fall back to the announcer's defaults. */
   announce: {

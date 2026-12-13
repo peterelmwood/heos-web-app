@@ -9,8 +9,9 @@
 
 import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,13 +20,14 @@ import express from 'express';
 import { Announcer } from '../server/announce/announcer.js';
 import { ClipStore } from '../server/announce/clips.js';
 import { Tts, normaliseText, placeholderSpeech } from '../server/announce/tts.js';
+import { parseEspeakVoices, parseSapiVoices, parseSayVoices, voicesInLanguage } from '../server/announce/voices.js';
 import { encodeWav, padWav, parseWav, sniffAudio } from '../server/announce/wav.js';
 import { createAnnounceRouter } from '../server/api/announce.js';
-import { parseMsSetting } from '../server/config.js';
+import { parseMsSetting, parseVoicesSetting } from '../server/config.js';
 import { apiErrorHandler } from '../server/api/routes.js';
 import { HeosClient, ADD_CRITERIA, SOURCE_IDS } from '../server/heos/client.js';
 import { MockHeosDevice } from '../server/heos/mock/device.js';
-import { until, withServer } from './helpers.js';
+import { projectRoot, stubSpeech, until, withServer } from './helpers.js';
 
 /** A WAV of silence, `seconds` long. */
 const silence = (seconds, sampleRate = 8000) => encodeWav(new Int16Array(Math.round(seconds * sampleRate)), sampleRate);
@@ -342,7 +344,6 @@ describe('speech', () => {
       const audio = await tts.synthesize(hostile);
       assert.equal(parseWav(audio).durationMs, 400);
 
-      const { readFile } = await import('node:fs/promises');
       assert.equal((await readFile(seen, 'utf8')).trim(), hostile);
       await assert.rejects(() => access(canary), 'the announcement text must not be executed');
     } finally {
@@ -367,6 +368,164 @@ describe('speech', () => {
     const info = parseWav(await tts.synthesize('Dinner is ready'));
     assert.ok(info.durationMs > 400, `expected audible speech, got ${info.durationMs}ms`);
     assert.equal(info.bitsPerSample, 16);
+  });
+});
+
+// ----------------------------------------------------------------- voices
+
+describe('reading the voices an engine has', () => {
+  test('eSpeak NG: the language code is the id, and MBROLA voices, which need extra data, are left out', () => {
+    const output = `Pty Language       Age/Gender VoiceName          File                 Other Languages
+ 2  en-gb           --/M      English_(Great_Britain) gmw/en               (en 2)
+ 2  en-us           --/M      English_(America)  gmw/en-US            (en 3)
+ 5  en-us          30/F      us-mbrola-1        mb/mb-us1            (en 7)
+ 5  en-029          --/M      English_(Caribbean) gmw/en-029           (en 10)
+`;
+    assert.deepEqual(parseEspeakVoices(output), [
+      { id: 'en-gb', label: 'English (Great Britain)', language: 'en-gb' },
+      { id: 'en-us', label: 'English (America)', language: 'en-us' },
+      { id: 'en-029', label: 'English (Caribbean)', language: 'en-029' },
+    ]);
+  });
+
+  test('macOS: names may hold spaces and brackets', () => {
+    const output = `Alex                en_US    # Most people recognize me by my voice.
+Bad News            en_US    # The light you see at the end of the tunnel is the headlamp.
+Eddy (English (UK)) en_GB    # Hello! My name is Eddy.
+Amélie              fr_CA    # Bonjour! Je m’appelle Amélie.
+`;
+    assert.deepEqual(parseSayVoices(output), [
+      { id: 'Alex', label: 'Alex', language: 'en_US' },
+      { id: 'Bad News', label: 'Bad News', language: 'en_US' },
+      { id: 'Eddy (English (UK))', label: 'Eddy (English (UK))', language: 'en_GB' },
+      { id: 'Amélie', label: 'Amélie', language: 'fr_CA' },
+    ]);
+  });
+
+  test('Windows: a name and a culture per line', () => {
+    assert.deepEqual(parseSapiVoices('Microsoft David Desktop\ten-US\r\nMicrosoft Hazel Desktop\ten-GB\r\n'), [
+      { id: 'Microsoft David Desktop', label: 'Microsoft David Desktop', language: 'en-US' },
+      { id: 'Microsoft Hazel Desktop', label: 'Microsoft Hazel Desktop', language: 'en-GB' },
+    ]);
+  });
+
+  test('empty or unrecognisable output gives no voices rather than nonsense', () => {
+    for (const parse of [parseEspeakVoices, parseSayVoices, parseSapiVoices]) {
+      for (const output of ['', '\n\n', 'command not found', 'Pty Language       Age/Gender VoiceName          File\n', '\t\n']) {
+        assert.deepEqual(parse(output), [], `${parse.name} on ${JSON.stringify(output)}`);
+      }
+    }
+  });
+
+  test('only voices in the given language are kept, whatever the region or spelling, and each once', () => {
+    const voices = [
+      { id: 'a', label: 'A', language: 'en_US' },
+      { id: 'b', label: 'B', language: 'EN-gb' },
+      { id: 'b', label: 'B again', language: 'en' },
+      { id: 'c', label: 'C', language: 'enm' },
+      { id: 'd', label: 'D', language: 'de-DE' },
+    ];
+    assert.deepEqual(voicesInLanguage(voices, 'en-AU'), [
+      { id: 'a', label: 'A' },
+      { id: 'b', label: 'B' },
+    ]);
+    assert.deepEqual(voicesInLanguage(voices, 'sv'), []);
+  });
+});
+
+describe('choosing a voice', () => {
+  const VOICES = [
+    { id: 'amy', label: 'Amy' },
+    { id: 'joe', label: 'Joe' },
+  ];
+  let stub;
+  let command;
+  /** A directory to put on PATH, holding a pretend `espeak-ng`. */
+  let dir;
+  before(async () => {
+    stub = await stubSpeech();
+    command = stub.command;
+    dir = await mkdtemp(path.join(tmpdir(), 'heos-fake-bin-'));
+    await writeFile(path.join(dir, 'espeak-ng'), '', { mode: 0o755 });
+  });
+  after(async () => {
+    await stub.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test('a custom command is given the chosen voice, and the configured one when none is chosen', async () => {
+    const tts = new Tts({ command, voice: 'amy', voices: VOICES });
+    await tts.synthesize('hello', { voice: 'joe' });
+    assert.equal(await stub.spokenBy(), 'joe');
+    await tts.synthesize('hello');
+    assert.equal(await stub.spokenBy(), 'amy', 'one choice must not stick to the next announcement');
+  });
+
+  test('configured voices are offered as they are; a custom command without any offers none', async () => {
+    assert.deepEqual(await new Tts({ command, voices: VOICES }).voices(), VOICES);
+    assert.deepEqual(await new Tts({ command }).voices(), []);
+  });
+
+  test('one voice is no choice, and neither is the placeholder chime or having no engine', async () => {
+    assert.deepEqual(await new Tts({ command, voices: VOICES.slice(0, 1) }).voices(), []);
+    assert.deepEqual(await new Tts({ preference: 'tone', voices: VOICES }).voices(), []);
+    assert.deepEqual(await new Tts({ preference: 'none', voices: VOICES }).voices(), []);
+  });
+
+  test('an engine is asked for its voices once, however many callers want them', async () => {
+    let asked = 0;
+    const list = async () => {
+      asked += 1;
+      return [...VOICES.map((voice) => ({ ...voice, language: 'en-GB' })), { id: 'eva', label: 'Eva', language: 'de-DE' }];
+    };
+    const tts = new Tts({ preference: 'espeak', platform: 'linux', language: 'en-US', env: { PATH: dir }, listVoices: list });
+    assert.deepEqual(await Promise.all([tts.voices(), tts.voices()]), [VOICES, VOICES]);
+    assert.deepEqual(await tts.voices(), VOICES);
+    assert.equal(asked, 1);
+  });
+
+  test('an engine that cannot list its voices offers none, says so once, and is asked again later', async () => {
+    let asked = 0;
+    const list = async () => {
+      asked += 1;
+      if (asked === 1) throw new Error('not today');
+      return VOICES.map((voice) => ({ ...voice, language: 'en' }));
+    };
+    const tts = new Tts({
+      preference: 'espeak', platform: 'linux', language: 'en', env: { PATH: dir }, listVoices: list, listRetryMs: 150,
+    });
+    const warnings = [];
+    const original = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      assert.deepEqual(await tts.voices(), []);
+      assert.deepEqual(await tts.voices(), [], 'the page polls, so a failure must not be retried at once');
+      assert.equal(asked, 1);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /not today/);
+      assert.equal((await until(async () => (await tts.voices()).length, { message: 'the retry' })), 2);
+    } finally {
+      console.warn = original;
+    }
+  });
+
+  test('Windows lists its voices, and reports one it does not have rather than using another', async (t) => {
+    const tts = new Tts({ preference: 'sapi', language: 'en' });
+    if (!(await tts.engine())) return t.skip('Windows speech is not available');
+    const voices = await tts.voices();
+    if (voices.length < 2) return t.skip('fewer than two English voices are installed');
+    const [first, second] = await Promise.all(voices.slice(0, 2).map((voice) => tts.synthesize('Dinner is ready', { voice: voice.id })));
+    assert.ok(!first.equals(second), 'two voices should not sound the same');
+    await assert.rejects(() => tts.synthesize('hello', { voice: 'Nobody' }), /voice "Nobody" is not installed/);
+  });
+
+  test('eSpeak NG lists its voices, and they sound different, when it is installed', async (t) => {
+    const tts = new Tts({ preference: 'espeak', language: 'en' });
+    if (!(await tts.engine())) return t.skip('espeak-ng is not installed');
+    const ids = (await tts.voices()).map((voice) => voice.id);
+    assert.ok(ids.includes('en-gb') && ids.includes('en-us'), `got ${ids}`);
+    const [british, american] = await Promise.all(['en-gb', 'en-us'].map((voice) => tts.synthesize('Dinner after the dance', { voice })));
+    assert.ok(!british.equals(american), 'two voices should not sound the same');
   });
 });
 
@@ -941,6 +1100,39 @@ describe('announcement settings', () => {
       assert.match(warnings[0], /HEOS_ANNOUNCE_LEAD_MS/);
     }
   });
+
+  test('voices are read as id=Label pairs, and a voice without a label goes by its id', () => {
+    const { result, warnings } = capturingWarnings(() =>
+      parseVoicesSetting(' en-us = American ,en-gb=British,, en-us+f3 = American (female), fr=, voices/a.onnx=A=B ,de'),
+    );
+    assert.deepEqual(result, [
+      { id: 'en-us', label: 'American' },
+      { id: 'en-gb', label: 'British' },
+      { id: 'en-us+f3', label: 'American (female)' },
+      { id: 'fr', label: 'fr' },
+      { id: 'voices/a.onnx', label: 'A=B' },
+      { id: 'de', label: 'de' },
+    ]);
+    assert.deepEqual(warnings, []);
+  });
+
+  test('no voices set means "ask the engine", quietly', () => {
+    for (const raw of [undefined, '', '   ', ' , ']) {
+      const { result, warnings } = capturingWarnings(() => parseVoicesSetting(raw));
+      assert.equal(result, null, JSON.stringify(raw));
+      assert.deepEqual(warnings, []);
+    }
+  });
+
+  test('a voice without an id, or listed twice, is dropped with a warning', () => {
+    const { result, warnings } = capturingWarnings(() => parseVoicesSetting('amy=Amy,=Nobody,amy=Amy again,joe=Joe'));
+    assert.deepEqual(result, [
+      { id: 'amy', label: 'Amy' },
+      { id: 'joe', label: 'Joe' },
+    ]);
+    assert.equal(warnings.length, 2);
+    for (const warning of warnings) assert.match(warning, /HEOS_TTS_VOICES/);
+  });
 });
 
 describe('announcement diagnostics', () => {
@@ -965,6 +1157,25 @@ describe('announcement diagnostics', () => {
       assert.ok(!lines.some((line) => /secret|dinner|plans/i.test(line)), 'the message itself is never logged');
     } finally {
       await h.close();
+    }
+  });
+
+  test('the voice used is logged by its id, or as "default"', async () => {
+    const stub = await stubSpeech();
+    const lines = [];
+    const tts = new Tts({ command: stub.command, voices: [{ id: 'amy', label: 'Amy' }, { id: 'joe', label: 'Joe' }] });
+    const h = await harness({ tts, log: (line) => lines.push(line) });
+    try {
+      await h.announce({ pids: [h.pid('Kitchen')], voice: 'joe' });
+      await h.announce({ pids: [h.pid('Kitchen')] });
+      assert.deepEqual(lines.filter((line) => / voice /.test(line)).map((line) => line.split(' - ')[1]), [
+        'voice id=joe',
+        'voice id=default',
+      ]);
+      for (const line of lines) assert.match(line, LINE);
+    } finally {
+      await h.close();
+      await stub.dispose();
     }
   });
 
@@ -1091,6 +1302,7 @@ describe('announcer when the speaker misbehaves', () => {
       const result = await h.announce({ pids: [pid], volume: 60 });
       h.manager.dropEvent = () => false;
       assert.equal(result.phase, 'done');
+      assert.equal(result.targets[0].outcome, 'timeout', 'the room is restored, but nobody saw the clip end');
       assert.equal((await h.client.getPlayerState(pid)).volume, 15);
     } finally {
       await h.close();
@@ -1204,6 +1416,8 @@ describe('announcer when the speaker misbehaves', () => {
       assert.equal(result.targets[0].status, 'done');
       assert.equal(result.targets[0].error, null);
       assert.ok(lines.some((line) => line.endsWith(` ${pid} outcome outcome=ended`)), lines.join('\n'));
+      // How the clip ended is published too: "done" alone does not say it was heard.
+      assert.equal(result.targets[0].outcome, 'ended');
       assert.equal((await h.client.getPlayerState(pid)).volume, 20);
     } finally {
       await h.close();
@@ -1366,4 +1580,37 @@ test('the announcement API, through the real server', async () => {
     assert.equal((await upload(silence(0.2), 'text/plain')).status, 400, 'a non-audio request carries no audio');
     assert.equal((await upload(Buffer.alloc(11 * 1024 * 1024), 'audio/wav')).status, 413);
   });
+});
+
+test('the terminal script lists the voices and speaks in the one it is given', async () => {
+  const stub = await stubSpeech();
+  const env = { HEOS_TTS_ENGINE: 'command', HEOS_TTS_COMMAND: stub.command, HEOS_TTS_VOICES: 'amy=Amy,joe=Joe' };
+  try {
+    await withServer({ port: 3435, env }, async ({ baseUrl }) => {
+      const script = (...args) =>
+        new Promise((resolve) => {
+          const file = path.join(projectRoot, 'scripts/play-test-audio.mjs');
+          execFile(process.execPath, [file, '--url', baseUrl, ...args], (err, stdout, stderr) =>
+            resolve({ code: err ? err.code : 0, stdout, stderr }),
+          );
+        });
+
+      const list = await script('--list');
+      assert.match(list.stdout, /Kitchen[^]*Voices[^]*joe +Joe/);
+
+      const spoken = await script('--room', 'Kitchen', '--voice', 'joe');
+      assert.equal(spoken.code, 0, spoken.stderr);
+      assert.equal(await stub.spokenBy(), 'joe');
+
+      const refused = await script('--room', 'Kitchen', '--voice', 'bob');
+      assert.equal(refused.code, 1);
+      assert.match(refused.stderr, /voice is not available/);
+
+      const tone = await script('--room', 'Kitchen', '--voice', 'joe', '--tone');
+      assert.equal(tone.code, 1);
+      assert.match(tone.stderr, /--voice/);
+    });
+  } finally {
+    await stub.dispose();
+  }
 });

@@ -20,6 +20,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
+import { checkVoice } from '../../public/js/checks.js';
 import { URL_STREAM_TITLE } from '../heos/protocol.js';
 import { normaliseText } from './tts.js';
 import { padWav, sniffAudio } from './wav.js';
@@ -117,7 +118,16 @@ export class Announcer extends EventEmitter {
     const engine = await this.tts.engine({ allowPlaceholder: this.isSimulated() });
     return {
       speech: engine
-        ? { available: true, engine: engine.id, label: engine.label, placeholder: engine.placeholder }
+        ? {
+            available: true,
+            engine: engine.id,
+            label: engine.label,
+            placeholder: engine.placeholder,
+            // Empty when there is no choice to offer.
+            voices: await this.tts.voices(),
+            // Null when the engine decides for itself.
+            defaultVoice: this.tts.voice,
+          }
         : { available: false },
       maxTextLength: this.limits.maxTextLength,
       maxAudioBytes: this.limits.maxAudioBytes,
@@ -125,13 +135,21 @@ export class Announcer extends EventEmitter {
     };
   }
 
-  /** Speak `text` on the given outputs. Resolves once playback has been started. */
-  async announceText({ text, pids, volume, resume }) {
+  /**
+   * Speak `text` on the given outputs, in one of the voices `capabilities()`
+   * lists or the default one. Resolves once playback has been started.
+   */
+  async announceText({ text, voice, pids, volume, resume }) {
     const clean = normaliseText(text, this.limits.maxTextLength);
     const allowPlaceholder = this.isSimulated();
     if (!(await this.tts.engine({ allowPlaceholder }))) {
       throw fail('No speech engine is available on this server. Record a message or send an audio file instead.', 503);
     }
+    // The voices are only looked up when one was chosen: the default voice must
+    // work, and work at once, on a server that cannot list them.
+    const refusal = checkVoice(voice, voice ? await this.tts.voices() : []);
+    if (refusal) throw fail(refusal, 400);
+    const chosen = voice?.trim() || null;
     return this.#announce({
       kind: 'speech',
       text: clean,
@@ -139,7 +157,8 @@ export class Announcer extends EventEmitter {
       volume,
       resume,
       prepare: async (state) => {
-        const audio = await this.tts.synthesize(clean, { allowPlaceholder });
+        this.#trace(state, null, 'voice', { id: chosen ?? this.tts.voice ?? 'default' });
+        const audio = await this.tts.synthesize(clean, { allowPlaceholder, voice: chosen });
         return this.#prepareClip(state, audio, sniffAudio(audio));
       },
     });
@@ -317,10 +336,19 @@ export class Announcer extends EventEmitter {
   }
 
   #publish(state) {
-    // Listeners get a copy without the private snapshot data.
+    // Listeners get a copy without the private snapshot data. `outcome` says how
+    // the wait for the clip ended (null until then): a room is "done" once it
+    // has been put back, whether or not the clip was seen to play through.
     this.current = {
       ...state,
-      targets: state.targets.map(({ pid, name, rooms, status, error }) => ({ pid, name, rooms, status, error })),
+      targets: state.targets.map(({ pid, name, rooms, status, error, outcome = null }) => ({
+        pid,
+        name,
+        rooms,
+        status,
+        error,
+        outcome,
+      })),
     };
     this.emit('update', this.current);
   }

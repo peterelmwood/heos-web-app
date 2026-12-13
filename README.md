@@ -75,6 +75,8 @@ Something the HEOS app does not do: say something to the house.
 - **Type it, record it, or pick a file.** Typed text is spoken by a voice on the machine running
   this app; a recording is captured in the browser; a file can be any WAV, MP3, M4A or FLAC — a door
   chime, say.
+- **Choose the voice.** When the server has more than one, a **Voice** menu appears under the text.
+  Each device remembers its own choice.
 - **Choose the outputs.** Tick any set of rooms. A group counts as one output, because a grouped
   room cannot play something its group is not playing.
 - **Each room is put back afterwards.** Its volume and mute are restored, and whatever was playing
@@ -137,7 +139,8 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_USERNAME` / `HEOS_PASSWORD` | — | HEOS account, signed in on connect to unlock services |
 | `HEOS_PUBLIC_URL` | derived | Origin the *speakers* fetch announcement audio from, e.g. `http://192.168.1.20:3000` |
 | `HEOS_TTS_ENGINE` | `auto` | `auto`, `say`, `espeak`, `sapi`, `command`, `tone`, or `none` |
-| `HEOS_TTS_VOICE` | — | Voice name passed to the speech engine |
+| `HEOS_TTS_VOICE` | — | The default voice, by the name the speech engine knows it by |
+| `HEOS_TTS_VOICES` | the engine's own | The voices to offer, as `id=Label,id=Label`; see [Choosing voices](#choosing-voices) |
 | `HEOS_TTS_COMMAND` | — | Your own speech command; see [Announcements](#announcements) |
 | `HEOS_ANNOUNCE_LEAD_MS` | `750` | Silence before each WAV announcement, in ms (0–10000; `0` turns it off) |
 | `HEOS_ANNOUNCE_TAIL_MS` | `1000` | Silence after each WAV announcement, in ms (0–10000; `0` turns it off) |
@@ -171,18 +174,41 @@ service.
 | Windows | SAPI, through PowerShell | built in |
 | Linux | eSpeak NG | `sudo apt install espeak-ng` |
 
-Pick a voice with `HEOS_TTS_VOICE` (`Samantha`, `en-gb`, …). For a better voice than those, point
-`HEOS_TTS_COMMAND` at anything that reads text from the file named by `$HEOS_TTS_TEXT_FILE` and
-writes a WAV to `$HEOS_TTS_OUTPUT` — [Piper](https://github.com/rhasspy/piper), for instance:
+For a better voice than those, point `HEOS_TTS_COMMAND` at anything that reads text from the file
+named by `$HEOS_TTS_TEXT_FILE` and writes a WAV to `$HEOS_TTS_OUTPUT`. The chosen voice is in
+`$HEOS_TTS_VOICE`. [Piper](https://github.com/OHF-Voice/piper1-gpl), for instance, with two of its
+voices downloaded to `/opt/voices`:
 
 ```bash
-HEOS_TTS_COMMAND='piper --model en_US-lessac-medium --output_file "$HEOS_TTS_OUTPUT" < "$HEOS_TTS_TEXT_FILE"' npm start
+HEOS_TTS_COMMAND='python3 -m piper_tts --data-dir /opt/voices -m "$HEOS_TTS_VOICE" -f "$HEOS_TTS_OUTPUT" --input-file "$HEOS_TTS_TEXT_FILE"' \
+HEOS_TTS_VOICE=en_US-lessac-medium \
+HEOS_TTS_VOICES='en_US-lessac-medium=American,en_GB-alan-medium=British' npm start
 ```
 
 The text always reaches the engine through that file, never on a command line, so nothing typed into
 the app can be read as an option or as shell syntax. With no engine at all, recording and audio
 files still work. The simulator substitutes a chime so `npm run demo` works anywhere; that
 placeholder is never used for real speakers.
+
+### Choosing voices
+
+The Announce tab offers the voices the speech engine has in the server's language. The default comes
+first: `HEOS_TTS_VOICE` if set (`Samantha`, `en-gb`, …), otherwise whatever the engine uses by itself.
+With fewer than two voices there is no choice, and no menu.
+
+Set `HEOS_TTS_VOICES` to decide what is offered instead: to give voices friendlier names, to add other
+languages, or to add eSpeak NG's variants, which are not listed by themselves:
+
+```bash
+HEOS_TTS_VOICES='en-us=American,en-gb=British,en-us+f3=American (female)' npm start
+```
+
+- A custom `HEOS_TTS_COMMAND` cannot be asked for its voices, so it has no menu without this setting.
+- Labels cannot contain commas. The names are not checked against the engine, so try each one.
+- Listing a single voice hides the menu. It does not make that voice the default; `HEOS_TTS_VOICE` does.
+- The engine is asked once, so restart the server after installing a voice.
+- On Windows, a voice that is not installed is reported when announcing; the default voice does not
+  stand in for it.
 
 ### Things to know
 
@@ -211,7 +237,9 @@ placeholder is never used for real speakers.
 - **Diagnosing a speaker.** With `HEOS_ANNOUNCE_DEBUG=1` the server logs a timestamped line for each
   step of each announcement — the clip and its length, the play request, every state the speaker
   reports, how the wait ended, and what was restored — prefixed `[announce]`. The message text is
-  never logged.
+  never logged. To make a test announcement from a terminal, run
+  `node scripts/play-test-audio.mjs --help`: it plays a sentence or a steady tone in one room
+  through a running copy of this app, and prints how the announcement went.
 - **Kid profiles check song titles online.** Titles are checked online only when a kid profile
   exists. To tell whether a song is explicit, the song's title, artist and album — never a profile
   name — are sent to Deezer's and Apple's public catalogues. Set `HEOS_CONTENT_CHECK=none` to send
@@ -246,6 +274,7 @@ server/
   announce/
     announcer.js    snapshot → interrupt → wait → restore, per output
     tts.js          finds a speech engine on the host and drives it
+    voices.js       reads the list of voices each engine prints
     clips.js        short-lived hosting of the audio speakers fetch
     wav.js          WAV header parsing, and recognising audio by its content
   api/              REST surface, announcement endpoints, generated SVG artwork
@@ -280,10 +309,10 @@ curl -X POST localhost:3000/api/play \
 # Announcements: speak text, or send a file as the raw request body
 curl -X POST localhost:3000/api/announce \
      -H 'content-type: application/json' \
-     -d '{"text":"Dinner is ready","pids":[100001,100002],"volume":45}'
+     -d '{"text":"Dinner is ready","pids":[100001,100002],"volume":45}'  # "voice":"en-gb" is optional
 curl -X POST 'localhost:3000/api/announce/audio?pids=100001&volume=45' \
      -H 'content-type: audio/wav' --data-binary @chime.wav
-curl localhost:3000/api/announce            # progress of the one in flight
+curl localhost:3000/api/announce            # the voices on offer, and progress of the one in flight
 curl -X DELETE localhost:3000/api/announce  # stop it and restore the rooms
 ```
 

@@ -15,7 +15,7 @@ import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { encodeWav } from '../server/announce/wav.js';
-import { launchChromium, until, withServer } from './helpers.js';
+import { launchChromium, stubSpeech, until, withServer } from './helpers.js';
 
 const PORT = 3421;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -59,7 +59,7 @@ after(async () => {
  * Open the app in a fresh page, failing the test on any console error.
  * Returns the page plus a counter of volume requests for throttling checks.
  */
-async function openApp({ viewport = { width: 430, height: 900 }, permissions = [] } = {}) {
+async function openApp({ viewport = { width: 430, height: 900 }, permissions = [], base = BASE } = {}) {
   const page = await browser.newPage({ viewport, permissions });
   const errors = [];
   const volumeRequests = [];
@@ -70,7 +70,7 @@ async function openApp({ viewport = { width: 430, height: 900 }, permissions = [
   page.on('request', (request) => {
     if (request.url().includes('/volume')) volumeRequests.push(request.url());
   });
-  await page.goto(BASE, { waitUntil: 'networkidle' });
+  await page.goto(base, { waitUntil: 'networkidle' });
   await page.locator('.tabbar').waitFor();
   return { page, errors, volumeRequests };
 }
@@ -668,22 +668,27 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
     try {
       await page.locator('.tab[data-tab="announce"]').click();
       const patio = page.getByRole('checkbox', { name: /Patio/ });
+      const patioKey = await patio.getAttribute('data-key');
+      // Asked of the page in one step. Finding the control first and then
+      // comparing it fails whenever a device event redraws the list in between,
+      // although focus was handed on correctly.
+      const focusedKey = () => page.evaluate(() => document.activeElement?.dataset.key);
       await patio.focus();
 
       // Toggling redraws the list. Focus has to land on the new copy of the
       // same room, or each press would strand a keyboard user.
       await page.keyboard.press('Space');
       assert.equal(await patio.getAttribute('aria-checked'), 'true');
-      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), patioKey);
       await page.keyboard.press('Space');
       assert.equal(await patio.getAttribute('aria-checked'), 'false');
-      assert.equal(await patio.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), patioKey);
 
       const resume = page.getByRole('switch', { name: /Resume music afterwards/ });
       await resume.focus();
       await page.keyboard.press('Enter');
       assert.equal(await resume.getAttribute('aria-checked'), 'false');
-      assert.equal(await resume.evaluate((node) => node === document.activeElement), true);
+      assert.equal(await focusedKey(), 'resume');
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
@@ -708,6 +713,147 @@ describe('browser', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () =>
     } finally {
       await page.close();
     }
+  });
+
+  /** Run `body` against a server of its own that offers these voices. */
+  const withVoices = async (voices, body, env = {}) => {
+    const stub = await stubSpeech();
+    try {
+      await withServer(
+        {
+          port: 3422,
+          env: { HEOS_TTS_ENGINE: 'command', HEOS_TTS_COMMAND: stub.command, HEOS_TTS_VOICES: voices, HEOS_TTS_VOICE: '', ...env },
+        },
+        ({ baseUrl }) => body({ baseUrl, spokenBy: stub.spokenBy }),
+      );
+    } finally {
+      await stub.dispose();
+    }
+  };
+  const optionsOf = (menu) => menu.locator('option').allInnerTexts();
+  const chosenOf = (menu) => menu.evaluate((select) => select.selectedOptions[0].textContent);
+
+  test('a voice can be chosen, is used, and is remembered until it is gone', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const context = await browser.newContext({ viewport: { width: 430, height: 900 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    const menu = page.getByLabel('Voice', { exact: true });
+    const openTab = async (baseUrl) => {
+      await page.goto(baseUrl, { waitUntil: 'networkidle' });
+      await page.locator('.tab[data-tab="announce"]').click();
+      await page.locator('.announce__meta span').first().filter({ hasText: /Spoken by/ }).waitFor();
+    };
+    const announce = async (baseUrl) => {
+      const current = async () => (await (await fetch(`${baseUrl}/api/announce`)).json()).current;
+      const previous = (await current())?.id;
+      await page.locator('.announce__text').fill('Dinner is ready');
+      await page.locator('.announce__send .btn--primary').click();
+      return until(
+        async () => {
+          const now = await current();
+          return now && now.id !== previous && ['done', 'failed'].includes(now.phase) ? now : null;
+        },
+        { message: 'the announcement to finish', timeout: 20_000 },
+      );
+    };
+    try {
+      await withVoices('amy=Amy,joe=Joe (deep)', async ({ baseUrl, spokenBy }) => {
+        await openTab(baseUrl);
+        // The default comes first and is what someone who never looks here gets.
+        assert.deepEqual(await optionsOf(menu), ['Default', 'Amy', 'Joe (deep)']);
+        assert.equal(await chosenOf(menu), 'Default');
+        assert.equal((await announce(baseUrl)).phase, 'done');
+        assert.equal(await spokenBy(), '(none)');
+
+        await menu.selectOption({ label: 'Joe (deep)' });
+        assert.equal((await announce(baseUrl)).phase, 'done');
+        assert.equal(await spokenBy(), 'joe');
+
+        await openTab(baseUrl);
+        assert.equal(await chosenOf(menu), 'Joe (deep)', 'the choice survives a reload');
+
+        // It belongs to typed text only.
+        for (const mode of ['Record', 'Audio file']) {
+          await page.getByRole('tab', { name: mode }).click();
+          assert.equal(await menu.isVisible(), false, mode);
+        }
+        await page.getByRole('tab', { name: 'Speak text' }).click();
+        assert.equal(await chosenOf(menu), 'Joe (deep)');
+      });
+
+      // The server comes back without that voice, and with a default of its own.
+      await withVoices(
+        'amy=Amy,eva=Eva',
+        async ({ baseUrl, spokenBy }) => {
+          await openTab(baseUrl);
+          assert.deepEqual(await optionsOf(menu), ['Default (Amy)', 'Eva'], 'the default voice is not listed twice');
+          assert.equal(await chosenOf(menu), 'Default (Amy)');
+          assert.equal((await announce(baseUrl)).phase, 'done', 'the lost voice must not be asked for');
+          assert.equal(await spokenBy(), 'amy');
+        },
+        { HEOS_TTS_VOICE: 'amy' },
+      );
+
+      // One voice is no choice, so there is no menu.
+      await withVoices('amy=Amy', async ({ baseUrl, spokenBy }) => {
+        await openTab(baseUrl);
+        assert.equal(await menu.isVisible(), false);
+        assert.equal((await announce(baseUrl)).phase, 'done');
+        assert.equal(await spokenBy(), '(none)');
+      });
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('the voice menu arrives without disturbing typing, works from the keyboard and fits a phone', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const long = `Longest voice name in the house ${'x'.repeat(60)}`;
+    await withVoices(`amy=Amy,joe=Joe,long=${long}`, async ({ baseUrl }) => {
+      const { page, errors } = await openApp({ base: baseUrl, viewport: { width: 320, height: 700 } });
+      try {
+        // Make the list of voices arrive mid-sentence.
+        await page.route('**/api/announce', async (route) => {
+          if (route.request().method() === 'GET') await new Promise((resolve) => setTimeout(resolve, 700));
+          await route.continue();
+        });
+        await page.locator('.tab[data-tab="announce"]').click();
+        const text = page.locator('.announce__text');
+        const menu = page.getByLabel('Voice', { exact: true });
+        await text.click();
+        assert.equal(await menu.isVisible(), false, 'no menu before there is anything to choose');
+        await page.keyboard.type('Dinner is ready', { delay: 90 });
+        await menu.waitFor();
+        assert.equal(await text.inputValue(), 'Dinner is ready');
+        assert.equal(await text.evaluate((node) => node === document.activeElement), true, 'the text field keeps focus');
+
+        await page.keyboard.press('Tab');
+        assert.equal(await menu.evaluate((node) => node === document.activeElement), true, 'Tab leads to the menu');
+        await menu.evaluate((node) => {
+          node.dataset.original = 'yes';
+        });
+        await page.keyboard.press('l');
+        assert.equal(await chosenOf(menu), long);
+        assert.equal(await overflowsSideways(page), false, 'a long name must not widen the page');
+
+        // Events redrawing the rest of the screen must leave the menu alone.
+        const { players } = await (await fetch(`${baseUrl}/api/players`)).json();
+        await fetch(`${baseUrl}/api/players/${players[0].pid}/volume`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ level: 33 }),
+        });
+        await page.waitForTimeout(400);
+        assert.equal(await menu.evaluate((node) => node === document.activeElement && node.dataset.original), 'yes');
+        assert.equal(await chosenOf(menu), long);
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    });
   });
 
   test('kid profile hides explicit songs and album Play skips them', async (t) => {

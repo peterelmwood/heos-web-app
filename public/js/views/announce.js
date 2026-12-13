@@ -64,6 +64,8 @@ export class AnnounceView {
     this.setVolume = prefs.setVolume !== false;
     this.volume = Number.isFinite(prefs.volume) ? prefs.volume : 40;
     this.resume = prefs.resume !== false;
+    /** Id of the chosen voice, or '' for the server's default. May name a voice the server no longer has. */
+    this.voice = typeof prefs.voice === 'string' ? prefs.voice : '';
 
     this.capabilities = null;
     this.text = '';
@@ -133,6 +135,7 @@ export class AnnounceView {
           setVolume: this.setVolume,
           volume: this.volume,
           resume: this.resume,
+          voice: this.voice,
         }),
       );
     } catch {
@@ -192,7 +195,7 @@ export class AnnounceView {
    * A text field that is being typed into must never be replaced: swapping the
    * node drops focus and the caret, and keystrokes that arrive afterwards land
    * nowhere. Everything that can change around it (the engine's name, the
-   * length limit) is patched onto these same nodes instead.
+   * length limit, the voices) is patched onto these same nodes instead.
    */
   buildSpeechField() {
     this.counter = h('span.announce__count');
@@ -215,7 +218,15 @@ export class AnnounceView {
         void this.send();
       }
     });
-    this.speechField = [this.textInput, h('div.announce__meta', null, this.speechNote, this.counter)];
+    this.voiceMenu = h('select', {
+      id: 'announce-voice',
+      onchange: () => {
+        this.voice = this.voiceMenu.value;
+        this.savePrefs();
+      },
+    });
+    this.voiceField = h('div.announce__voice', { hidden: true }, h('label', { for: 'announce-voice' }, 'Voice'), this.voiceMenu);
+    this.speechField = [this.textInput, h('div.announce__meta', null, this.speechNote, this.counter), this.voiceField];
     this.patchSpeechField();
   }
 
@@ -229,6 +240,37 @@ export class AnnounceView {
       : speech?.label
         ? `Spoken by ${speech.label}.`
         : '';
+    this.patchVoiceMenu();
+  }
+
+  /** Offer the server's voices. The options are replaced only when they change, so an open menu stays open. */
+  patchVoiceMenu() {
+    const voices = this.capabilities?.speech?.voices ?? [];
+    const preset = this.capabilities?.speech?.defaultVoice;
+    const presetLabel = voices.find((voice) => voice.id === preset)?.label ?? preset;
+    const options = [
+      { id: '', label: presetLabel ? `Default (${presetLabel})` : 'Default' },
+      ...voices.filter((voice) => voice.id !== preset),
+    ];
+    const offered = JSON.stringify(options);
+    if (this.voiceMenu.dataset.offered !== offered) {
+      this.voiceMenu.dataset.offered = offered;
+      fill(this.voiceMenu, options.map(({ id, label }) => h('option', { value: id }, label)));
+      this.voiceMenu.value = this.offeredVoice() ?? '';
+    }
+    this.voiceField.hidden = !voices.length;
+  }
+
+  /**
+   * The chosen voice if the server offers it, or null for its default. The
+   * choice itself is kept, as a server that is restarting or cannot list its
+   * voices right now looks the same as one that has lost them.
+   */
+  offeredVoice() {
+    const voices = this.capabilities?.speech?.voices ?? [];
+    return voices.some((voice) => voice.id === this.voice && voice.id !== this.capabilities.speech.defaultVoice)
+      ? this.voice
+      : null;
   }
 
   speechUnavailable() {
@@ -530,7 +572,7 @@ export class AnnounceView {
       const clip = this.clip[this.mode];
       const { announcement } =
         this.mode === 'speech'
-          ? await api.announceText({ text: this.text, ...options })
+          ? await api.announceText({ text: this.text, voice: this.offeredVoice(), ...options })
           : await api.announceAudio(clip.blob, { ...options, label: clip.label });
       setAnnouncement(announcement);
     } catch (err) {
