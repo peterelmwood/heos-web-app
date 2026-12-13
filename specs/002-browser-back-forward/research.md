@@ -39,6 +39,11 @@ entries for sheets would race with those changes, and about 20 call sites would 
 Back, Forward and a two-step jump with a sheet open; Back while sending; Back twice quickly; and a new
 screen opened while the return was still in progress, which has to wait for the return to finish.
 
+**Corrected after review**: that check missed two quick presses while a form is sending. The second one left the
+form's screen, and returning while it was still landing made Chromium abort the form's request. Returning at
+once after every press fixed neither: four quick presses then moved back and forth without end. The router
+now waits until no move has arrived for 50 ms and returns once.
+
 **Known limit**: on the first entry of the visit there is no `popstate`, so Back leaves the app.
 
 **Alternatives considered**: the Navigation API's cancellable events (browsers limit cancelling Back, and

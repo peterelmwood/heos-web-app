@@ -1983,6 +1983,42 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
     await assertAt(page, '/rooms');
   });
 
+  scenario('pressing Back repeatedly while a form is being sent changes nothing either', async ({ open }) => {
+    let release;
+    const url = 'http://stream.example.com/live.mp3';
+    const { page } = await open('/rooms', {
+      before: (fresh) =>
+        fresh.route('**/api/play-url', async (route) => {
+          await new Promise((resolve) => {
+            release = resolve;
+          });
+          await route.fulfill({ json: { ok: true } });
+        }),
+    });
+    for (const tab of ['announce', 'rooms', 'announce', 'music']) await openTab(page, tab);
+    await page.getByRole('button', { name: 'Play a stream URL' }).click();
+    await streamUrl(page).fill(url);
+    await sheetButton(page, 'Play').click();
+    await until(() => release, { message: 'the request to be held' });
+
+    for (const presses of [2, 4]) {
+      await page.evaluate((count) => {
+        for (let i = 0; i < count; i += 1) history.back();
+      }, presses);
+      await page.waitForTimeout(400);
+      assert.equal(await streamUrl(page).inputValue(), url, 'the form is still open');
+      await assertAt(page, '/music', { level: 'Music' });
+    }
+
+    release();
+    await sheetClosed(page);
+    await assertAt(page, '/now');
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goBack();
+    await assertAt(page, '/announce');
+  });
+
   scenario('a refused form can be closed with Back', async ({ open }) => {
     const { page } = await open('/rooms', {
       before: (fresh) => fresh.route('**/api/play-url', (route) => route.fulfill({ status: 502, json: { error: 'No room' } })),

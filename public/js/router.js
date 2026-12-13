@@ -9,6 +9,13 @@
 const TABS = ['rooms', 'music', 'now', 'announce'];
 
 /**
+ * How long Back and Forward must have been quiet before a move is undone. Undoing one while another is still
+ * landing makes Chromium abort requests in progress. It can also overshoot, because `go` counts from wherever
+ * the browser is when it runs.
+ */
+const QUIET_MS = 50;
+
+/**
  * @typedef {{tab: string, sid?: number, cid?: string}} Route
  * @typedef {{index: number, viewer: string, path: object[], parentIsPrevious: boolean}} Entry
  */
@@ -56,8 +63,12 @@ export function createRouter({ window, show, intercept = () => false }) {
   const { history, location } = window;
   /** @type {Entry} the entry on screen */
   let current = { index: 0, viewer: '', path: [], parentIsPrevious: false };
-  /** True between an intercepted move and the browser being back on `current`. */
+  /** True between an intercepted move and the browser being on `target`. */
   let returning = false;
+  let returnTimer;
+  /** While returning: the index the browser is on, and the one it should end on. */
+  let position = 0;
+  let target = 0;
   let waiting = [];
   /** True between `back()` and the move it causes, so that a double tap goes back once. */
   let goingBack = false;
@@ -82,18 +93,28 @@ export function createRouter({ window, show, intercept = () => false }) {
     // Without saved state the user changed the address by hand, which adds an entry after this one.
     const entry = saved ?? { index: current.index + 1, viewer: current.viewer, path: [], parentIsPrevious: false };
 
+    const wasReturning = returning;
+    if (!wasReturning) position = target = current.index;
+    const step = entry.index - position;
+    const undoing = position - target;
+    position = entry.index;
+
+    if (!(wasReturning && position === target) && !intercept()) {
+      // After a move that is being undone, another in the same direction counts from where the user should be.
+      if (undoing && Math.sign(step) === Math.sign(undoing)) target += step;
+      else target = position;
+    }
+    window.clearTimeout(returnTimer);
+    returning = position !== target;
     if (returning) {
-      returning = false;
-      const actions = waiting;
-      waiting = [];
-      if (entry.index === current.index) {
-        for (const action of actions) action();
-        return;
-      }
-      // Back or Forward was pressed again before the return finished. It wins over anything still waiting.
-    } else if (intercept()) {
-      returning = true;
-      history.go(current.index - entry.index);
+      returnTimer = window.setTimeout(() => history.go(target - position), QUIET_MS);
+      return;
+    }
+
+    const actions = waiting;
+    waiting = [];
+    if (wasReturning && target === current.index) {
+      for (const action of actions) action();
       return;
     }
 

@@ -113,6 +113,7 @@ Someone opens a menu or form and presses Back to dismiss it, as phone apps do.
 
 - **Back pressed several times quickly**: the app ends on the screen the browser's history points to.
 - **Back during a sheet's closing**: the second press navigates normally.
+- **Back pressed several times quickly while a form is sending**: every press is undone, and the form and screen stay.
 - **The HEOS system is unreachable when a link is opened**: the address is kept, and the level opens once the system is reachable.
 - **The system answers with an error while a link's source is being looked up**: the address is kept and "Could not load" is shown with Try again. An error is not proof that the source is gone.
 - **Several Back presses after a profile change**: each earlier Music entry shows the same source list, so some presses appear to do nothing.

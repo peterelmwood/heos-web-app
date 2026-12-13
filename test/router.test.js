@@ -48,18 +48,23 @@ describe('addresses', () => {
 });
 
 /** Run something later, and let `settled` know that it is still to come. */
-let pending = 0;
+const pending = new Set();
 const later = (action, ms = 0) => {
-  pending += 1;
-  setTimeout(() => {
-    pending -= 1;
+  const timer = setTimeout(() => {
+    pending.delete(timer);
     action();
   }, ms);
+  pending.add(timer);
+  return timer;
+};
+const cancel = (timer) => {
+  clearTimeout(timer);
+  pending.delete(timer);
 };
 
 const settled = async () => {
   do await new Promise((resolve) => setTimeout(resolve));
-  while (pending);
+  while (pending.size);
 };
 
 /** Just enough of a browser window: a history list whose traversals arrive later, as popstate events. */
@@ -101,6 +106,8 @@ function fakeWindow(address = '/', state = null) {
   return {
     history,
     location,
+    setTimeout: later,
+    clearTimeout: cancel,
     addEventListener: (type, handler) => {
       assert.equal(type, 'popstate');
       listener = handler;
@@ -244,8 +251,44 @@ describe('router', () => {
     window.history.back();
     window.history.back();
     await settled();
-    assert.equal(router.current.index, window.at());
-    assert.deepEqual(shown.at(-1), [window.addresses()[window.at()], window.at()]);
+    assert.deepEqual(shown, [['/now', 2]], 'the first press was undone and the second went back one');
+    assert.equal(router.current.index, 2);
+    assert.equal(window.at(), 2);
+  });
+
+  test('moves made in a burst are all undone while the screen must stay, and the next one works', async () => {
+    for (const burst of [[-1, -1], [-1, -1, -1, -1], [1, 1], [-1, 1, -1]]) {
+      const label = `moves ${burst}`;
+      let blocking = false;
+      const window = fakeWindow('/music');
+      let opened = false;
+      const { router, shown } = started(window, () => {
+        if (blocking && !opened) {
+          opened = true;
+          later(() => router.push({ tab: 'announce' }, ADULT));
+        }
+        return blocking;
+      });
+      for (let i = 0; i < 8; i += 1) router.push({ tab: i % 2 ? 'now' : 'rooms' }, ADULT);
+      // Entries on both sides, so that returning can overshoot.
+      window.history.go(-3);
+      await settled();
+      shown.length = 0;
+
+      blocking = true;
+      for (const delta of burst) window.history.go(delta);
+      const deadline = Date.now() + 5000;
+      while (window.addresses().at(-1) !== '/announce' && Date.now() < deadline) await settled();
+      assert.deepEqual(shown, [], label);
+      assert.equal(window.at(), 6, `${label}: the waiting screen follows the one that stayed`);
+      assert.equal(router.current.index, 6, label);
+      assert.equal(window.addresses().length, 7, label);
+
+      blocking = false;
+      router.back();
+      await settled();
+      assert.deepEqual(shown.map(([, index]) => index), [5], label);
+    }
   });
 
   test('back() works again if the browser dropped the last one, and a double call goes back once', async () => {

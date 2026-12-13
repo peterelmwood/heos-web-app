@@ -22,11 +22,18 @@ Neither module uses the DOM or the store, so both can be tested in Node. Types a
 
 **On `popstate`**
 
-1. Call `intercept()`. If it returns true, go back to the current entry and do not call `show`.
+1. Call `intercept()`. If it returns true, return to the current entry once no more moves arrive, and do not
+   call `show`.
 2. Otherwise make the new entry current and call `show(route, entry)`.
 
-While returning in step 1, `push` and `replace` wait until the return finishes, and a further Back or
-Forward is handled normally. `show` must not call `push`. It may call `replace`.
+While returning in step 1, `push` and `replace` wait until the return finishes. A further Back or Forward
+calls `intercept()` again. If it returns true, that move is undone too. If it returns false, only the earlier
+moves are undone, so after Back closes a menu, a second quick Back goes back one screen.
+
+The wait matters. Returning while another move is still landing makes Chromium abort requests in
+progress, such as the one a form is sending, and can overshoot without end.
+
+`show` must not call `push`. It may call `replace`.
 
 An entry that the app did not write (for example after the user edits the `#` part) is treated as a new
 address following the current one.
