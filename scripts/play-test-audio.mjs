@@ -27,8 +27,10 @@ Usage: node scripts/play-test-audio.mjs [options]
   --tone [seconds]   play a steady tone (default 5 seconds) in place of speech
   --text <words>     what to say (default: a sentence that starts with "Alpha"
                      and ends with "Omega", so a clipped start or end is easy to hear)
+  --voice <id>       the voice to speak in, from --list (default: the server's own)
   --no-resume        do not resume the room's music afterwards
-  --list             list the rooms and stop; plays nothing
+  --list             list the rooms, and the voices if there is a choice, and
+                     stop; plays nothing
   --help             show this text
 `;
 
@@ -69,6 +71,7 @@ function readOptions() {
         volume: { type: 'string', default: '40' },
         tone: { type: 'boolean', default: false },
         text: { type: 'string', default: DEFAULT_TEXT },
+        voice: { type: 'string' },
         'no-resume': { type: 'boolean', default: false },
         list: { type: 'boolean', default: false },
         help: { type: 'boolean', default: false },
@@ -86,6 +89,8 @@ function readOptions() {
   if (toneSeconds !== null && !(toneSeconds > 0 && toneSeconds <= 60)) quit('--tone takes a length from 1 to 60 seconds');
   if (!values.tone && positionals.length) quit(`Unexpected "${positionals[0]}".\n\n${USAGE}`);
 
+  if (values.tone && values.voice) quit('--voice only applies to speech, so it cannot be used with --tone');
+
   const keepVolume = values.volume.toLowerCase() === 'keep';
   const volume = keepVolume ? null : Number(values.volume);
   if (!keepVolume && !(Number.isInteger(volume) && volume >= 0 && volume <= 100)) {
@@ -93,7 +98,7 @@ function readOptions() {
   }
 
   const origin = (values.url ?? process.env.HEOS_WEB_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
-  return { origin, room: values.room, volume, toneSeconds, text: values.text, resume: !values['no-resume'], list: values.list };
+  return { origin, room: values.room, volume, toneSeconds, text: values.text, voice: values.voice, resume: !values['no-resume'], list: values.list };
 }
 
 /** A WAV of a steady tone, faded at both ends so it does not click. */
@@ -152,12 +157,12 @@ function chooseRoom(players, wanted) {
 const describeRoom = (player) =>
   `${player.state}, volume ${player.volume}, ${player.muted ? 'muted' : 'not muted'}, playing: ${player.nowPlaying?.song || player.nowPlaying?.station || 'nothing'}`;
 
-function startAnnouncement(origin, pid, { toneSeconds, text, volume, resume }) {
+function startAnnouncement(origin, pid, { toneSeconds, text, voice, volume, resume }) {
   if (toneSeconds === null) {
     return api(origin, '/announce', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text, pids: [pid], volume, resume }),
+      body: JSON.stringify({ text, voice, pids: [pid], volume, resume }),
     });
   }
   const query = new URLSearchParams({ pids: String(pid), label: 'Test tone', resume: String(resume) });
@@ -202,6 +207,12 @@ async function main() {
   const { players } = await api(options.origin, '/players');
   if (options.list) {
     for (const player of players) console.log(`  ${player.name}`);
+    const { speech } = (await api(options.origin, '/announce')).capabilities;
+    if (speech.voices?.length) {
+      console.log('Voices for --voice:');
+      const width = Math.max(...speech.voices.map((voice) => voice.id.length));
+      for (const voice of speech.voices) console.log(`  ${voice.id.padEnd(width)}  ${voice.label}`);
+    }
     return;
   }
 

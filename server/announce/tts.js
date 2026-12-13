@@ -15,23 +15,43 @@ import { access, constants, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { parseEspeakVoices, parseSapiVoices, parseSayVoices, voicesInLanguage } from './voices.js';
 import { encodeWav, parseWav } from './wav.js';
 
 const SYNTH_TIMEOUT_MS = 30_000;
+/** Listing speaks nothing, so it is quick or it is stuck; the Announce tab waits for it. */
+const LIST_TIMEOUT_MS = 10_000;
+/** How long to leave an engine alone after it failed to list its voices. */
+const LIST_RETRY_MS = 60_000;
 
 /** Reads the text and writes the WAV named by two environment variables. */
 const SAPI_SCRIPT = [
   'Add-Type -AssemblyName System.Speech;',
   '$voice = New-Object System.Speech.Synthesis.SpeechSynthesizer;',
-  'if ($env:HEOS_TTS_VOICE) { $voice.SelectVoice($env:HEOS_TTS_VOICE) }',
+  // Left to itself PowerShell carries on after this fails, and speaks in the default voice.
+  'if ($env:HEOS_TTS_VOICE) { try { $voice.SelectVoice($env:HEOS_TTS_VOICE) } catch {',
+  '[Console]::Error.WriteLine(\'The voice "\' + $env:HEOS_TTS_VOICE + \'" is not installed\'); exit 1 } }',
   '$voice.SetOutputToWaveFile($env:HEOS_TTS_OUTPUT);',
   '$voice.Speak([System.IO.File]::ReadAllText($env:HEOS_TTS_TEXT_FILE));',
   '$voice.Dispose();',
 ].join(' ');
 
+/** Prints one line per installed voice: its name, a tab, its culture. */
+const SAPI_LIST_SCRIPT = [
+  '$ErrorActionPreference = \'Stop\';',
+  '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false;',
+  'Add-Type -AssemblyName System.Speech;',
+  '$voice = New-Object System.Speech.Synthesis.SpeechSynthesizer;',
+  'foreach ($entry in $voice.GetInstalledVoices()) { if ($entry.Enabled) {',
+  '[Console]::WriteLine($entry.VoiceInfo.Name + [char]9 + $entry.VoiceInfo.Culture.Name) } }',
+  '$voice.Dispose();',
+].join(' ');
+
 /**
  * The engines we know how to drive. `args` receives the text file, the output
- * path and the configured voice, and returns an argv — never a shell string.
+ * path and the voice to use, and returns an argv — never a shell string.
+ * `listArgs` is the argv that prints the engine's voices, and `parseVoices`
+ * reads what it printed.
  */
 const ENGINES = {
   say: {
@@ -42,18 +62,24 @@ const ENGINES = {
     args: ({ textFile, outFile, voice }) => [
       '-o', outFile, '--data-format=LEI16@22050', ...(voice ? ['-v', voice] : []), '-f', textFile,
     ],
+    listArgs: ['-v', '?'],
+    parseVoices: parseSayVoices,
   },
   espeak: {
     label: 'eSpeak NG',
     platforms: ['linux', 'darwin', 'win32', 'freebsd', 'openbsd'],
     binaries: ['espeak-ng', 'espeak'],
     args: ({ textFile, outFile, voice }) => ['-w', outFile, ...(voice ? ['-v', voice] : []), '-f', textFile],
+    listArgs: ['--voices'],
+    parseVoices: parseEspeakVoices,
   },
   sapi: {
     label: 'Windows voice',
     platforms: ['win32'],
     binaries: ['powershell.exe', 'pwsh.exe'],
     args: () => ['-NoProfile', '-NonInteractive', '-Command', SAPI_SCRIPT],
+    listArgs: ['-NoProfile', '-NonInteractive', '-Command', SAPI_LIST_SCRIPT],
+    parseVoices: parseSapiVoices,
   },
 };
 
@@ -80,6 +106,7 @@ async function findOnPath(names, env) {
   return null;
 }
 
+/** Run a program and resolve to what it printed. */
 function run(file, args, options) {
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout: SYNTH_TIMEOUT_MS, windowsHide: true, ...options }, (error, stdout, stderr) => {
@@ -87,10 +114,16 @@ function run(file, args, options) {
         const detail = String(stderr || error.message).trim().split('\n').pop();
         reject(new Error(`Speech engine failed: ${detail}`));
       } else {
-        resolve();
+        resolve(stdout);
       }
     });
   });
+}
+
+/** Ask an engine for every voice it has. */
+async function listEngineVoices({ id, binary }, env) {
+  const { listArgs, parseVoices } = ENGINES[id];
+  return parseVoices(await run(binary, listArgs, { env, timeout: LIST_TIMEOUT_MS }));
 }
 
 /**
@@ -143,26 +176,48 @@ export class Tts {
    * @param {object} [options]
    * @param {string} [options.preference] auto | say | espeak | sapi | command | tone | none
    * @param {string|null} [options.command] custom shell command (`HEOS_TTS_COMMAND`)
-   * @param {string|null} [options.voice] engine-specific voice name
+   * @param {string|null} [options.voice] engine-specific voice name, used when none is chosen
+   * @param {import('./voices.js').Voice[]|null} [options.voices] the voices to offer; null asks the engine
+   * @param {string} [options.language] only voices in this language are offered when the engine is asked
+   * @param {typeof listEngineVoices} [options.listVoices] how to ask it
+   * @param {number} [options.listRetryMs]
    */
-  constructor({ preference = 'auto', command = null, voice = null, platform = process.platform, env = process.env } = {}) {
+  constructor({
+    preference = 'auto',
+    command = null,
+    voice = null,
+    voices = null,
+    language = Intl.DateTimeFormat().resolvedOptions().locale,
+    platform = process.platform,
+    env = process.env,
+    listVoices = listEngineVoices,
+    listRetryMs = LIST_RETRY_MS,
+  } = {}) {
     this.preference = preference || 'auto';
     this.command = command;
     this.voice = voice;
+    this.configuredVoices = voices;
+    this.language = language;
     this.platform = platform;
     this.env = env;
-    this.detected = undefined;
+    this.listVoices = listVoices;
+    this.listRetryMs = listRetryMs;
+    /** @type {Promise<{id: string, label: string, binary?: string} | null> | null} */
+    this.detection = null;
+    /** @type {Promise<import('./voices.js').Voice[]> | null} */
+    this.listing = null;
   }
 
-  /** Find a real engine once; the answer does not change while we run. */
-  async #detect() {
-    if (this.detected !== undefined) return this.detected;
-    this.detected = null;
+  /** Find a real engine once, shared by all callers; the answer does not change while we run. */
+  #detect() {
+    this.detection ??= this.#findEngine();
+    return this.detection;
+  }
 
-    if (this.preference === 'none' || this.preference === 'tone') return this.detected;
+  async #findEngine() {
+    if (this.preference === 'none' || this.preference === 'tone') return null;
     if (this.command && ['auto', 'command'].includes(this.preference)) {
-      this.detected = { id: 'command', label: 'Custom speech command' };
-      return this.detected;
+      return { id: 'command', label: 'Custom speech command' };
     }
 
     const candidates = this.preference === 'auto' ? AUTO_ORDER[this.platform] ?? ['espeak'] : [this.preference];
@@ -170,12 +225,9 @@ export class Tts {
       const engine = ENGINES[id];
       if (!engine || !engine.platforms.includes(this.platform)) continue;
       const binary = await findOnPath(engine.binaries, this.env);
-      if (binary) {
-        this.detected = { id, label: engine.label, binary };
-        break;
-      }
+      if (binary) return { id, label: engine.label, binary };
     }
-    return this.detected;
+    return null;
   }
 
   /**
@@ -196,18 +248,54 @@ export class Tts {
   }
 
   /**
+   * The voices there are to choose from: none when there is no choice to make.
+   *
+   * @returns {Promise<import('./voices.js').Voice[]>}
+   */
+  async voices() {
+    const engine = await this.#detect();
+    if (!engine) return [];
+    const voices = this.configuredVoices ?? (engine.id === 'command' ? [] : await this.#askEngine(engine));
+    return voices.length > 1 ? voices : [];
+  }
+
+  /**
+   * Ask once and share the answer, as listing can take a second. A failure
+   * means "no choice" rather than "no speech". It is held only for a while,
+   * because the page asks several times during an announcement.
+   */
+  #askEngine(engine) {
+    this.listing ??= this.listVoices(engine, this.env).then(
+      (voices) => voicesInLanguage(voices, this.language),
+      (err) => {
+        console.warn(`[heos] Could not list the voices of ${engine.label}, so only its default is offered: ${err.message}`);
+        setTimeout(() => {
+          this.listing = null;
+        }, this.listRetryMs).unref();
+        return [];
+      },
+    );
+    return this.listing;
+  }
+
+  /**
    * Turn text into a WAV file.
    *
    * @param {string} text already normalised
+   * @param {object} [options]
+   * @param {boolean} [options.allowPlaceholder]
+   * @param {string|null} [options.voice] a voice id from `voices()`; the configured voice when not given.
+   *   Callers must check it against that list: a custom command may use it in a shell.
    * @returns {Promise<Buffer>}
    */
-  async synthesize(text, { allowPlaceholder = false } = {}) {
+  async synthesize(text, { allowPlaceholder = false, voice = null } = {}) {
     const engine = await this.engine({ allowPlaceholder });
     if (!engine) {
       throw Object.assign(new Error('No speech engine is available on this server'), { statusCode: 503 });
     }
     if (engine.id === 'tone') return placeholderSpeech(text);
 
+    const speaker = voice || this.voice;
     const dir = await mkdtemp(path.join(tmpdir(), 'heos-tts-'));
     const textFile = path.join(dir, 'announcement.txt');
     const outFile = path.join(dir, 'announcement.wav');
@@ -217,7 +305,7 @@ export class Tts {
         ...this.env,
         HEOS_TTS_TEXT_FILE: textFile,
         HEOS_TTS_OUTPUT: outFile,
-        ...(this.voice ? { HEOS_TTS_VOICE: this.voice } : {}),
+        ...(speaker ? { HEOS_TTS_VOICE: speaker } : {}),
       };
 
       if (engine.id === 'command') {
@@ -226,7 +314,8 @@ export class Tts {
         await run(this.command, [], { shell: true, env });
       } else {
         const definition = ENGINES[engine.id];
-        await run(this.detected.binary, definition.args({ textFile, outFile, voice: this.voice }), { env });
+        const { binary } = await this.#detect();
+        await run(binary, definition.args({ textFile, outFile, voice: speaker }), { env });
       }
 
       const audio = await readFile(outFile).catch(() => null);
