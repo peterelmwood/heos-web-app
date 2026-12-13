@@ -25,6 +25,10 @@ npm run demo       # no hardware? run against the built-in HEOS simulator
   to are shown greyed out with a "Sign in required" badge, exactly like the app.
 - Drills through the container hierarchy — Artists → albums → tracks, Genres, playlists, radio
   categories — with a back stack, artwork, and paged loading for large libraries.
+- The browser's Back and Forward (or the phone's back gesture) retrace the tabs and levels you opened,
+  with lists, searches and scroll position as you left them. Every level has its own address, so a
+  reload stays put and a bookmark works. With a menu or form open, Back closes that first. Switching
+  profile clears the trail: Back never shows one listener what another was browsing.
 - Per-source search using the criteria the service itself advertises (Artist / Album / Track for a
   library, Station for TuneIn).
 - Every row has the "…" action sheet with the four HEOS add-criteria, plus **Add to / Remove from
@@ -276,6 +280,8 @@ server/
   api/              REST surface, announcement endpoints, generated SVG artwork
   ws/hub.js         broadcasts HEOS events, enriched with fresh player state
 public/             zero-build ES modules: dom helpers, store, four views
+  js/router.js      addresses and browser history; the only code that touches window.history
+  js/levels.js      what is kept of a Music level so Back and reload can show it again
 test/               unit tests + end-to-end tests over real TCP + browser tests
 ```
 
@@ -351,10 +357,12 @@ The main files:
   Also WAV parsing, audio sniffing, and that announcement text cannot reach a shell.
 - `forms.test.js` — what counts as a valid name, address, stream URL or account, and that the API
   refuses the same values the forms do.
+- `router.test.js` — addresses, history entries (including Back while a sheet is open), and what is
+  saved about a Music level, against a stand-in for the browser window.
 - `browser.test.js` — drives the real UI in Chromium against the real server: the browse hierarchy,
   the action sheet, the mini player, live progress from device events, search, volume interaction,
-  announcing typed text, a microphone recording and an uploaded file, and every form staying
-  unsubmittable until its input is valid.
+  announcing typed text, a microphone recording and an uploaded file, every form staying
+  unsubmittable until its input is valid, and Back, Forward, reload and links on every screen.
 
 The browser tests need a Chromium:
 

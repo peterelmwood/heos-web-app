@@ -75,6 +75,9 @@ api.setProfile(state.profileId);
 export const currentProfile = () => state.profiles.find((profile) => profile.id === state.profileId) ?? null;
 export const isKidProfile = () => currentProfile()?.kind === 'kid';
 
+/** Who is looking, for history entries. A profile that becomes a kid's counts as someone else. */
+export const viewerKey = () => `${state.profileId ?? ''}:${isKidProfile() ? 'kid' : 'adult'}`;
+
 /** Bump the epoch and tell the views to reset and reload. */
 function profileChanged() {
   state.profileEpoch += 1;
@@ -152,10 +155,11 @@ export async function loadProfiles() {
   return state.profiles;
 }
 
-export function setTab(tab) {
+/** Show a tab. `record: false` means Back or Forward led here, so no history entry is added. */
+export function setTab(tab, { record = true } = {}) {
   if (state.tab === tab) return;
   state.tab = tab;
-  store.emit('tab', tab);
+  store.emit('tab', { tab, record });
 }
 
 export function setTarget(pid) {

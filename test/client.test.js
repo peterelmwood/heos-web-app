@@ -225,12 +225,32 @@ test('stations stream directly and can be favourited', async () => {
 test('AUX inputs are browsable per player and playable', async () => {
   const rooms = await client.browse({ sid: SOURCE_IDS.AUX_INPUT });
   assert.ok(rooms.items.length >= 2);
-  const inputs = await client.browse({ sid: SOURCE_IDS.AUX_INPUT, cid: rooms.items[0].cid });
-  assert.equal(inputs.items[0].type, 'media_input');
+  const owner = rooms.items.find((item) => item.sid < 0);
+  assert.equal(owner.container, true, 'a source inside a source opens, though the device does not call it a container');
+  assert.equal(owner.cid, undefined);
 
-  await client.playInput({ pid, input: inputs.items[0].mid });
+  const inputs = await client.browse({ sid: owner.sid });
+  const [input] = inputs.items;
+  assert.equal(input.type, 'media_input', 'the device calls it a station, but it is not played like one');
+  assert.equal(input.container, false);
+  assert.equal(input.cid, String(owner.sid), 'whose input it is');
+  assert.equal(inputs.total, inputs.items.length, 'asking for more would return the same inputs again');
+
+  await client.playInput({ pid, input: input.mid, sourcePid: input.cid });
   const state = await client.getPlayerState(pid);
   assert.equal(state.state, 'play');
+});
+
+test('an input saved in another list keeps its type there, so it can still be removed', async () => {
+  const offline = new HeosClient({ host: '127.0.0.1' });
+  const saved = { container: 'no', mid: 'inputs/aux1', type: 'station', playable: 'yes', name: 'Turntable', image_url: '' };
+  offline.connection.send = async () => ({ message: { returned: 1, count: 30 }, payload: [saved] });
+  for (const sid of [SOURCE_IDS.FAVORITES, SOURCE_IDS.HISTORY]) {
+    const { items: [item], total } = await offline.browse({ sid });
+    assert.equal(item.type, 'station');
+    assert.equal(item.cid, undefined, 'the list is not the device the input belongs to');
+    assert.equal(total, 30);
+  }
 });
 
 test('grouping creates and dissolves a group', async () => {

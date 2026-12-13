@@ -4,6 +4,8 @@ import { h, artwork } from '../dom.js';
 import { icon } from '../icons.js';
 
 let openSheet = null;
+/** True while the open sheet is waiting for an answer, so Back must not close it. */
+let busy = false;
 
 /**
  * @param {object} options
@@ -84,4 +86,21 @@ export function closeSheet() {
   document.removeEventListener('keydown', onKeydown);
   openSheet?.remove();
   openSheet = null;
+  busy = false;
+}
+
+/** @param {HTMLElement} sheet what `showSheet` returned; ignored once it is no longer the open one */
+export function setSheetBusy(sheet, value) {
+  if (sheet === openSheet) busy = value;
+}
+
+/**
+ * Back or Forward was pressed. Closes the open sheet, unless it is busy.
+ *
+ * @returns {boolean} whether a sheet was open, and so whether the screen must stay as it is
+ */
+export function dismissSheet() {
+  if (!openSheet) return false;
+  if (!busy) closeSheet();
+  return true;
 }

@@ -4,8 +4,11 @@ import { api } from './api.js';
 import { artwork, fill, h } from './dom.js';
 import { icon } from './icons.js';
 import { transport } from './actions.js';
+import { dismissSheet } from './components/sheet.js';
 import { attempt } from './components/toast.js';
 import { connectEvents } from './events.js';
+import { saveLevel } from './levels.js';
+import { createRouter } from './router.js';
 import { openDevicePicker, promptForHost } from './system.js';
 import { AnnounceView } from './views/announce.js';
 import { MusicView } from './views/music.js';
@@ -22,6 +25,7 @@ import {
   state,
   store,
   targetPlayer,
+  viewerKey,
 } from './store.js';
 
 const TABS = [
@@ -34,9 +38,28 @@ const TABS = [
 class App {
   constructor(root) {
     this.root = root;
+    this.router = createRouter({
+      window,
+      show: (route, entry) => this.showEntry(route, entry),
+      // With a sheet open, Back closes it instead of leaving the screen behind it.
+      intercept: () => {
+        const sheetWasOpen = dismissSheet();
+        if (sheetWasOpen) this.keepFocusVisible();
+        return sheetWasOpen;
+      },
+    });
+    // Nothing is loaded for this screen until `start`, but the right tab is on show meanwhile.
+    state.tab = this.router.start(viewerKey()).route.tab;
     this.views = {
       rooms: new RoomsView(),
-      music: new MusicView(),
+      music: new MusicView({
+        opened: (stack) => this.record({ stack, parentIsPrevious: true }),
+        up: (stack) => this.goUp(stack),
+        resolved: (stack) => {
+          this.router.replace(...this.entryFor(stack));
+          this.arrived();
+        },
+      }),
       now: new NowPlayingView(),
       announce: new AnnounceView(),
     };
@@ -47,7 +70,12 @@ class App {
 
     fill(root, ...Object.values(this.views).map((view) => view.element), this.mini, this.tabbar);
 
-    store.on('tab', () => this.syncTabs());
+    store.on('tab', ({ tab, record }) => {
+      this.syncTabs();
+      if (!record) return; // `showEntry` does the rest
+      void this.views[tab].activate();
+      this.record();
+    });
     store.on('players', () => this.renderMini());
     store.on('target', () => this.renderMini());
     store.on('progress', (detail) => this.updateMiniProgress(detail));
@@ -55,11 +83,81 @@ class App {
     store.on('profile', () => {
       state.queue = { pid: null, items: [], total: 0 };
       void refreshQueue().catch(() => {});
+      // After MusicView has reset itself, because it subscribed first.
+      this.router.replace({ tab: state.tab }, { viewer: viewerKey(), path: [] });
+      this.arrived();
     });
 
     this.renderTabs();
     this.syncTabs();
   }
+
+  // --------------------------------------------------------------- history
+
+  /** Open the screen the address names. Called once, when players and sources have been requested. */
+  start() {
+    this.showEntry(this.router.route, this.router.current);
+  }
+
+  /** Display the screen of a history entry. Never adds an entry. */
+  showEntry(route, { viewer, path }) {
+    const now = viewerKey();
+    if (viewer !== now) {
+      // Someone else's place in the music is not shown, not even its title.
+      route = { tab: route.tab };
+      path = [];
+      this.router.replace(route, { viewer: now, path });
+    }
+    setTab(route.tab, { record: false });
+    if (route.tab === 'music' && route.sid !== undefined && !path.length) void this.views.music.showAddress(route);
+    else if (route.tab === 'music') void this.views.music.showPath(path);
+    else void this.views[route.tab].activate();
+    this.arrived();
+  }
+
+  /** Add a history entry for the screen the user just opened. */
+  record({ stack = this.views.music.stack, parentIsPrevious = false } = {}) {
+    const [route, entry] = this.entryFor(stack);
+    this.router.push(route, { ...entry, parentIsPrevious });
+    this.arrived();
+  }
+
+  /** The address and saved entry for the screen on show. */
+  entryFor(stack) {
+    const viewer = viewerKey();
+    if (state.tab !== 'music') return [{ tab: state.tab }, { viewer, path: [] }];
+    const [, ...levels] = stack;
+    const { kind, sid, cid } = levels.at(-1) ?? {};
+    // An address that is still being looked up has no levels worth saving yet.
+    return [{ tab: 'music', sid, cid }, { viewer, path: kind === 'address' ? [] : levels.map(saveLevel) }];
+  }
+
+  /** The Music header's Back arrow: one level up, wherever the user came from. */
+  goUp(stack) {
+    if (this.router.current.parentIsPrevious) {
+      this.router.back();
+      return;
+    }
+    void this.views.music.show(stack);
+    this.record({ stack });
+  }
+
+  /** A screen was just displayed. */
+  arrived() {
+    const source = state.tab === 'music' ? this.views.music.stack[1]?.title : null;
+    document.title = `${source ?? TABS.find(({ id }) => id === state.tab).label} · HEOS`;
+    this.keepFocusVisible();
+  }
+
+  /** If what had focus is gone or hidden, focus the screen, so that the keyboard carries on from there. */
+  keepFocusVisible() {
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || !focused.getClientRects().length) {
+      this.views[state.tab].element.focus({ preventScroll: true });
+    }
+  }
+
+  // ------------------------------------------------------------------ shell
 
   renderTabs() {
     fill(
@@ -83,8 +181,8 @@ class App {
   syncTabs() {
     for (const [id, view] of Object.entries(this.views)) {
       const active = state.tab === id;
+      if (!active) view.deactivate?.();
       view.element.hidden = !active;
-      if (active) void view.activate?.();
     }
     for (const button of this.tabbar.children) {
       button.classList.toggle('tab--on', button.dataset.tab === state.tab);
@@ -219,7 +317,7 @@ async function boot() {
   if (state.status.connected) {
     await Promise.allSettled([refreshPlayers(), refreshSources()]);
   }
-  app.syncTabs();
+  app.start();
 }
 
 boot();

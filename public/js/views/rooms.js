@@ -23,7 +23,7 @@ import {
 
 export class RoomsView {
   constructor() {
-    this.element = h('section.screen', { id: 'screen-rooms' });
+    this.element = h('section.screen', { id: 'screen-rooms', tabindex: '-1' });
     this.header = h('header.header');
     this.body = h('div.scroll');
     this.element.append(this.header, this.body);
