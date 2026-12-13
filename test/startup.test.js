@@ -20,6 +20,17 @@ test('`node server/index.js` starts the server and serves the API', async () => 
   assert.equal(status.mode, 'mock');
 });
 
+test('every screen address serves the app, and unknown API addresses do not', async () => {
+  await withServer({ port: 3414 }, async ({ baseUrl }) => {
+    for (const address of ['/', '/rooms', '/music/1024?cid=album%3A1.1', '/nonsense']) {
+      const response = await fetch(baseUrl + address);
+      assert.equal(response.status, 200, address);
+      assert.match(await response.text(), /id="app"/, address);
+    }
+    assert.equal((await fetch(`${baseUrl}/api/music/1024`)).status, 404);
+  });
+});
+
 test('starts from a path containing a space and a symlink', async () => {
   // Reproduces the real failure: `import.meta.url` percent-encodes the space
   // and resolves the symlink, so a naive comparison against argv[1] is false

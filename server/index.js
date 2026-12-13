@@ -27,8 +27,9 @@ export function createApp() {
   app.use('/api', createApiRouter());
   app.use('/api', (req, res) => res.status(404).json({ error: `No such endpoint: ${req.method} ${req.originalUrl}` }));
   app.use(express.static(publicDir, { extensions: ['html'] }));
-  // Single page app: anything unmatched renders the shell.
-  app.get(/^(?!\/api\/).*/, (req, res) => res.sendFile(path.join(publicDir, 'index.html')));
+  // Single page app: anything unmatched renders the shell. `root` matters: without it, Express
+  // refuses the file when the app is installed below a folder whose name starts with a dot.
+  app.get(/^(?!\/api\/).*/, (req, res) => res.sendFile('index.html', { root: publicDir }));
   app.use(apiErrorHandler);
   return app;
 }

@@ -3,6 +3,10 @@
  *
  * A navigation stack of browse levels: sources → containers → tracks, with
  * per-source search, paging, and the "…" action sheet on every row.
+ *
+ * Every level has its own history entry. This view reports the levels the user
+ * opens through `nav`, and `app.js` calls `showPath` when Back or Forward
+ * lands on one.
  */
 
 import { api } from '../api.js';
@@ -12,29 +16,51 @@ import { checkStreamUrl } from '../checks.js';
 import { chooseRoom, describeType, openItemActions, playItem } from '../actions.js';
 import { showFormSheet } from '../components/form-sheet.js';
 import { attempt } from '../components/toast.js';
+import { createLevelCache, newLevelId, restoreLevel } from '../levels.js';
 import { openProfilePicker } from '../profiles.js';
 import { currentProfile, isKidProfile, setTab, state, store, targetPlayer } from '../store.js';
 
 const PAGE_SIZE = 100;
 const FAVORITES_SID = 1028;
+/** Local Music and AUX Input: they list servers and inputs that have a source id of their own. */
+const PARENT_SIDS = [1024, 1027];
 
 export class MusicView {
-  constructor() {
-    this.element = h('section.screen', { id: 'screen-music' });
+  /**
+   * @param {object} nav records in the browser history what the user does here
+   * @param {(stack: object[]) => void} nav.opened a level was opened from its parent
+   * @param {(stack: object[]) => void} nav.up go up to the last level of `stack`
+   * @param {(stack: object[]) => void} nav.resolved the current address turned out to mean `stack`
+   */
+  constructor(nav) {
+    this.nav = nav;
+    this.element = h('section.screen', { id: 'screen-music', tabindex: '-1' });
     this.header = h('header.header');
     this.body = h('div.scroll');
     this.element.append(this.header, this.body);
 
+    /** The source list: always the first level, and never replaced. */
+    this.root = { kind: 'sources', title: 'Music', loading: true, scrollTop: 0 };
     /** @type {Array<object>} navigation stack; index 0 is the source list */
-    this.stack = [{ kind: 'sources', title: 'Music' }];
+    this.stack = [this.root];
+    /** Levels opened so far, so that returning to one does not load it again. */
+    this.levels = createLevelCache();
+    /** Whether this tab is on screen. Its scroll position cannot be read while it is hidden. */
+    this.active = false;
     this.rowNodes = new Map();
 
     store.on('sources', () => {
-      if (this.current().kind === 'sources') this.render();
+      this.root.loading = false;
+      this.root.error = null;
+      const level = this.current();
+      if (level === this.root) this.render();
+      // The system answers again: open what could not be opened before.
+      else if (this.active && level.error && !level.loaded && !level.loading) void this.load(level);
     });
     store.on('players', () => this.applyNowPlaying());
     store.on('target', () => this.renderHeader());
     store.on('profile', () => {
+      this.reset();
       void this.loadSources();
     });
     store.on('profiles', () => this.renderHeader());
@@ -42,6 +68,8 @@ export class MusicView {
     const recheck = debounce(() => void this.reloadChecking(), 500);
     store.on('verdicts', recheck);
     store.on('profile', () => recheck.cancel());
+
+    this.render();
   }
 
   current() {
@@ -49,15 +77,21 @@ export class MusicView {
   }
 
   async activate() {
-    if (!state.sources.length) await this.loadSources();
-    this.render();
+    await this.show(this.stack);
+  }
+
+  /** Called just before this tab is hidden. */
+  deactivate() {
+    this.rememberScroll();
+    this.active = false;
   }
 
   async loadSources() {
-    this.stack = [{ kind: 'sources', title: 'Music', loading: true }];
-    this.render();
+    const level = this.root;
+    level.loading = true;
+    level.error = null;
+    this.renderIfCurrent(level);
     const epoch = state.profileEpoch;
-    const level = this.current();
     try {
       const { sources } = await api.sources();
       if (epoch !== state.profileEpoch) return;
@@ -68,61 +102,138 @@ export class MusicView {
       level.error = err.message;
     }
     level.loading = false;
-    this.render();
+    this.renderIfCurrent(level);
   }
 
   // ------------------------------------------------------------ navigation
 
-  async open(level) {
-    this.stack.push(level);
+  /** Display a chain of levels, without adding a history entry. */
+  async show(stack) {
+    this.rememberScroll();
+    this.active = true;
+    this.stack = stack;
+    const level = this.current();
+    if (level !== this.root) {
+      this.levels.touch(level);
+      this.levels.trim(new Set(stack.map(({ id }) => id)));
+    }
     this.render();
-    await this.load(level);
+    this.body.scrollTop = level.scrollTop;
+
+    if (level === this.root) {
+      if (!state.sources.length) await this.loadSources();
+    } else if (!level.loaded) {
+      if (!level.loading) await this.load(level);
+    } else {
+      await this.reloadChecking();
+    }
   }
 
-  back() {
-    if (this.stack.length <= 1) return;
-    this.stack.pop();
-    this.render();
+  /** Display the levels saved with a history entry, reusing the ones still in memory. */
+  showPath(path) {
+    return this.show([this.root, ...path.map((saved) => this.levels.get(saved.id) ?? restoreLevel(saved))]);
+  }
+
+  /** Display the level an address names when nothing else is known about it. */
+  showAddress({ sid, cid }) {
+    return this.show([this.root, { kind: 'address', id: newLevelId(), title: 'Music', sid, cid, items: [], loading: false, loaded: false, scrollTop: 0 }]);
+  }
+
+  /** Work out which levels lead to an address, then display it as if the user had opened them. */
+  async resolve(level) {
+    level.loading = true;
+    level.error = null;
+    this.renderIfCurrent(level);
+    const epoch = state.profileEpoch;
+    let stack;
+    try {
+      stack = await this.stackTo(level);
+    } catch (err) {
+      level.error = err.message;
+    }
+    level.loading = false;
+    if (epoch !== state.profileEpoch || this.current() !== level) return;
+    if (level.error) {
+      this.render();
+      return;
+    }
+    // While another tab is on screen, the entry there is not this one. It is resolved on return.
+    if (!this.active) return;
+    const shown = this.show(stack);
+    this.nav.resolved(stack);
+    await shown;
+  }
+
+  /** The levels from the source list down to `sid` and `cid`, or just the source list if there is no such source. */
+  async stackTo({ sid, cid }) {
+    const sources = state.sources.length ? state.sources : (await api.sources()).sources;
+    const known = sources.find((source) => source.sid === sid);
+    const levels = known ? [sourceLevel(known)] : await this.findInside(sources, sid);
+    if (!levels) return [this.root];
+    // Only the source's name is known. The container's own name is not in its address.
+    if (cid !== undefined) levels.push(restoreLevel({ id: newLevelId(), sid, cid, title: levels.at(-1).title }));
+    return [this.root, ...levels];
+  }
+
+  /** Look for a source among the servers and inputs that other sources list. */
+  async findInside(sources, sid) {
+    let failure = null;
+    for (const source of sources.filter((candidate) => PARENT_SIDS.includes(candidate.sid))) {
+      const parent = sourceLevel(source);
+      try {
+        const { items } = await api.browse({ sid: source.sid, start: 0, count: PAGE_SIZE });
+        const item = items.find((entry) => entry.container && entry.sid === sid);
+        if (item) return [parent, containerLevel(item, parent)];
+      } catch (err) {
+        failure = err;
+      }
+    }
+    // Not finding it means nothing if one of the lists could not be read.
+    if (failure) throw failure;
+    return null;
+  }
+
+  async open(level) {
+    const shown = this.show([...this.stack, level]);
+    this.nav.opened(this.stack);
+    await shown;
+  }
+
+  /** Forget everything below the source list: someone else is looking now. */
+  reset() {
+    this.levels.clear();
+    this.stack = [this.root];
+    this.root.scrollTop = 0;
+    this.body.scrollTop = 0;
+  }
+
+  rememberScroll() {
+    if (this.active) this.current().scrollTop = this.body.scrollTop;
   }
 
   /** Jump straight to a source, used by the "Browse music" shortcuts. */
   async openSource(source) {
-    await this.open({
-      kind: 'browse',
-      sid: source.sid,
-      cid: undefined,
-      title: source.name,
-      subtitle: describeType(source.type),
-      source,
-      items: [],
-      loading: true,
-      searchable: true,
-    });
+    await this.open(sourceLevel(source));
   }
 
   async openContainer(item, parent) {
-    await this.open({
-      kind: 'browse',
-      sid: item.sid ?? parent.sid,
-      cid: item.cid,
-      title: item.name,
-      subtitle: item.artist ?? describeType(item.type),
-      source: parent.source,
-      container: item,
-      items: [],
-      loading: true,
-    });
+    await this.open(containerLevel(item, parent));
   }
 
   async load(level, { append = false } = {}) {
+    if (level.kind === 'address') {
+      await this.resolve(level);
+      return;
+    }
     level.loading = true;
     if (!append) {
       level.items = [];
       level.rawOffset = 0;
       level.hidden = 0;
       level.checking = 0;
+      level.loaded = false;
     }
-    this.render();
+    this.renderIfCurrent(level);
     const epoch = state.profileEpoch;
     try {
       // Kid pages hide rows, so paging follows what the server read, not what it returned.
@@ -136,13 +247,14 @@ export class MusicView {
       level.total = result.total ?? level.rawOffset;
       level.options = result.options ?? [];
       level.error = null;
+      level.loaded = true;
       if (level.searchable && level.criteria === undefined) void this.loadCriteria(level);
     } catch (err) {
       if (epoch !== state.profileEpoch) return;
       level.error = err.message;
     }
     level.loading = false;
-    this.render();
+    this.renderIfCurrent(level);
   }
 
   /**
@@ -155,7 +267,6 @@ export class MusicView {
     const level = this.current();
     if (level.kind !== 'browse' || level.loading || level.searching) return;
     const epoch = state.profileEpoch;
-    const scrollTop = this.body.scrollTop;
     const apply = () => {
       if (epoch !== state.profileEpoch || this.current() !== level || level.loading || level.searching) return false;
       return true;
@@ -196,8 +307,9 @@ export class MusicView {
     } catch {
       return; // a failed refresh keeps the list as it was
     }
+    this.rememberScroll();
     this.render();
-    this.body.scrollTop = scrollTop;
+    this.body.scrollTop = level.scrollTop;
   }
 
   applyResults(level, result) {
@@ -217,7 +329,7 @@ export class MusicView {
     } catch {
       level.criteria = [];
     }
-    if (this.current() === level) this.render();
+    this.renderIfCurrent(level);
   }
 
   async runSearch(level, query, scid) {
@@ -225,11 +337,11 @@ export class MusicView {
     level.scid = scid;
     if (!query.trim()) {
       level.results = null;
-      this.render();
+      this.renderIfCurrent(level);
       return;
     }
     level.searching = true;
-    this.render();
+    this.renderIfCurrent(level);
     const epoch = state.profileEpoch;
     try {
       // No scid searches every criteria at once ("All").
@@ -243,10 +355,15 @@ export class MusicView {
       level.error = err.message;
     }
     level.searching = false;
-    this.render();
+    this.renderIfCurrent(level);
   }
 
   // --------------------------------------------------------------- render
+
+  /** For answers that arrive late: the user may have moved to another level. */
+  renderIfCurrent(level) {
+    if (this.current() === level) this.render();
+  }
 
   render() {
     this.renderHeader();
@@ -262,7 +379,7 @@ export class MusicView {
     fill(
       this.header,
       this.stack.length > 1
-        ? h('button.iconbtn', { type: 'button', 'aria-label': 'Back', onclick: () => this.back() }, icon('back'))
+        ? h('button.iconbtn', { type: 'button', 'aria-label': 'Back', onclick: () => this.nav.up(this.stack.slice(0, -1)) }, icon('back'))
         : null,
       h(
         'div.header__title',
@@ -654,6 +771,21 @@ export class MusicView {
       onDone: () => setTab('now'),
     });
   }
+}
+
+function sourceLevel(source) {
+  return restoreLevel({ id: newLevelId(), sid: source.sid, title: source.name, subtitle: describeType(source.type) });
+}
+
+function containerLevel(item, parent) {
+  return restoreLevel({
+    id: newLevelId(),
+    sid: item.sid ?? parent.sid,
+    cid: item.cid,
+    title: item.name,
+    subtitle: item.artist ?? describeType(item.type),
+    container: item,
+  });
 }
 
 /**

@@ -152,7 +152,7 @@ async function settle(page, expectedTitle) {
 
 /** Click a named source or container row and wait for the level it opens. */
 async function openLevel(page, label) {
-  await page.getByText(label, { exact: true }).click();
+  await page.locator('#screen-music .rows').getByText(label, { exact: true }).click();
   await settle(page, label);
 }
 
@@ -1115,5 +1115,740 @@ describe('forms accept only valid input', { skip: process.env.HEOS_SKIP_BROWSER_
     } finally {
       await page.close();
     }
+  });
+});
+
+/** What the user can see about where they are. */
+const whereAmI = (page) =>
+  page.evaluate(() => {
+    const screens = [...document.querySelectorAll('.screen[id]')].filter((screen) => screen.getClientRects().length);
+    const focused = document.activeElement;
+    return {
+      address: location.pathname + location.search,
+      screen: screens.map((screen) => screen.id.replace('screen-', '')).join(),
+      tab: [...document.querySelectorAll('.tab--on')].map((tab) => tab.dataset.tab).join(),
+      title: document.title,
+      level: document.querySelector('#screen-music .header__title')?.firstChild?.textContent,
+      focusVisible: focused !== document.body && focused.getClientRects().length > 0,
+      entries: history.length,
+    };
+  });
+
+/**
+ * Wait until the app shows `address`, with the matching tab on screen and highlighted.
+ * `level` is the Music header to expect, and `row` a row that must be listed.
+ */
+async function assertAt(page, address, { level, row, focus = true } = {}) {
+  const tab = address.split(/[/?]/)[1];
+  const expected = { address, screen: tab, tab, ...(focus ? { focusVisible: true } : {}), ...(level ? { level } : {}) };
+  let seen;
+  try {
+    await until(
+      async () => {
+        seen = await whereAmI(page);
+        return Object.entries(expected).every(([key, value]) => seen[key] === value);
+      },
+      { message: address, timeout: 5_000 },
+    );
+  } catch {
+    assert.deepEqual(seen, { ...seen, ...expected });
+  }
+  if (row) await page.locator('#screen-music .rows .row', { hasText: row }).first().waitFor();
+  return seen;
+}
+
+/** Open the app at an address, with an optional profile, recording errors and requests. */
+async function openAt(address = '/', { profileId, before } = {}) {
+  const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+  const errors = [];
+  const requests = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+  });
+  page.on('request', (request) => requests.push({ method: request.method(), path: request.url().slice(BASE.length) }));
+  if (profileId) {
+    // Only on the first load, so that a later choice in the page survives a reload.
+    await page.addInitScript((id) => {
+      if (!sessionStorage.getItem('seeded')) localStorage.setItem('heos.profileId', id);
+      sessionStorage.setItem('seeded', '1');
+    }, profileId);
+  }
+  await before?.(page);
+  await page.goto(BASE + address, { waitUntil: 'networkidle' });
+  return { page, errors, requests };
+}
+
+const openTab = (page, tab) => page.locator(`.tab[data-tab="${tab}"]`).click();
+const upArrow = (page) => page.locator('#screen-music').getByRole('button', { name: 'Back', exact: true });
+
+// Not an artist that other tests play, or the name could be on screen as the current song.
+const ARTIST = { name: 'Mira Solvang', address: '/music/1024?cid=artist%3A3' };
+const ALBUM = { name: 'Blue Room Sessions', address: '/music/1024?cid=album%3A3.1', track: 'Autumn Letters' };
+/** Every Music level on the way to ALBUM, outermost first. */
+const WAY_TO_ALBUM = [
+  ['/music', 'Music'],
+  ['/music/1024', 'Local Music'],
+  ['/music/1024?cid=artists', 'Artists'],
+  [ARTIST.address, ARTIST.name],
+  [ALBUM.address, ALBUM.name],
+];
+
+async function openAlbum(page) {
+  for (const [, level] of WAY_TO_ALBUM.slice(1)) await openLevel(page, level);
+  await assertAt(page, ALBUM.address, { level: ALBUM.name });
+}
+
+describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
+  const scenario = (name, body) =>
+    test(name, async (t) => {
+      if (!browser) return t.skip('no Chromium available');
+      const pages = [];
+      const profiles = [];
+      const open = async (...args) => {
+        const opened = await openAt(...args);
+        pages.push(opened.page);
+        return opened;
+      };
+      const createProfile = async (name, kind) => {
+        const created = await postJson('/api/profiles', { name: `${name} ${Date.now()}`, kind });
+        assert.equal(created.status, 201);
+        const { profile } = await created.json();
+        profiles.push(profile);
+        return profile;
+      };
+      try {
+        await body({ open, createProfile });
+      } finally {
+        for (const page of pages) await page.close();
+        for (const { id } of profiles) await fetch(`${BASE}/api/profiles/${id}`, { method: 'DELETE' });
+      }
+    });
+
+  // ------------------------------------------------------ going back and forward
+
+  scenario('Back and Forward retrace Music levels and tabs', async ({ open }) => {
+    const { page, errors, requests } = await open('/');
+    await assertAt(page, '/music', { level: 'Music' });
+    await openAlbum(page);
+    await openTab(page, 'now');
+    await assertAt(page, '/now');
+    await openTab(page, 'rooms');
+    await assertAt(page, '/rooms');
+
+    await page.goBack();
+    await assertAt(page, '/now');
+    for (const [address, level] of [...WAY_TO_ALBUM].reverse()) {
+      await page.goBack();
+      await assertAt(page, address, { level });
+    }
+    for (const [address, level] of WAY_TO_ALBUM.slice(1)) {
+      await page.goForward();
+      await assertAt(page, address, { level });
+    }
+    await page.goForward();
+    await assertAt(page, '/now');
+
+    assert.deepEqual(requests.filter(({ method }) => method !== 'GET'), [], 'moving around must not send commands');
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('only opening a different screen adds a history entry', async ({ open }) => {
+    const { page } = await open('/music');
+    const { entries } = await assertAt(page, '/music');
+    await openTab(page, 'music');
+    assert.equal((await assertAt(page, '/music')).entries, entries, 'tapping the current tab');
+    await openLevel(page, 'Local Music');
+    assert.equal((await assertAt(page, '/music/1024')).entries, entries + 1, 'opening a level');
+    await openTab(page, 'music');
+    assert.equal((await assertAt(page, '/music/1024', { level: 'Local Music' })).entries, entries + 1, 'tapping Music inside Music');
+    await page.getByLabel('Search Local Music').fill('aurora');
+    await page.locator('#screen-music .section-title', { hasText: 'results for' }).waitFor();
+    assert.equal((await assertAt(page, '/music/1024', { focus: false })).entries, entries + 1, 'searching');
+    await openTab(page, 'rooms');
+    assert.equal((await assertAt(page, '/rooms')).entries, entries + 2, 'changing tab');
+  });
+
+  scenario("the app's own Back arrow goes up one level", async ({ open }) => {
+    const { page, errors } = await open('/music');
+    await openAlbum(page);
+    const { entries } = await whereAmI(page);
+
+    // The parent is the previous entry, so this is the browser's Back and Forward can undo it.
+    await upArrow(page).click();
+    assert.equal((await assertAt(page, ARTIST.address, { level: ARTIST.name, row: ALBUM.name })).entries, entries);
+    await page.goForward();
+    await assertAt(page, ALBUM.address, { level: ALBUM.name });
+
+    // Coming from another tab it is not, so going up opens the parent as a new entry.
+    await openTab(page, 'now');
+    await openTab(page, 'music');
+    await assertAt(page, ALBUM.address, { level: ALBUM.name });
+    await upArrow(page).click();
+    await assertAt(page, ARTIST.address, { level: ARTIST.name, row: ALBUM.name });
+    await page.goBack();
+    await assertAt(page, ALBUM.address, { level: ALBUM.name });
+    await page.goBack();
+    await assertAt(page, '/now');
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('tapping the Back arrow twice quickly never leaves the Music tab', async ({ open }) => {
+    const { page } = await open('/rooms');
+    await openTab(page, 'music');
+    await openLevel(page, 'Local Music');
+    await upArrow(page).evaluate((button) => {
+      button.click();
+      button.click();
+    });
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.waitForTimeout(200);
+    await assertAt(page, '/music', { level: 'Music' });
+  });
+
+  scenario('the first Back of the visit leaves the app', async ({ open }) => {
+    const { page } = await open('/', { before: (fresh) => fresh.goto('about:blank') });
+    await assertAt(page, '/music');
+    await page.goBack();
+    assert.equal(page.url(), 'about:blank');
+  });
+
+  scenario('pressing Back many times quickly ends on the screen the address names', async ({ open }) => {
+    const { page, errors } = await open('/');
+    await openAlbum(page);
+    await openTab(page, 'now');
+    await openTab(page, 'announce');
+    await page.evaluate(() => {
+      for (let i = 0; i < 4; i += 1) history.back();
+    });
+    await page.waitForTimeout(300);
+    const { address } = await whereAmI(page);
+    await assertAt(page, address, { level: WAY_TO_ALBUM.find(([at]) => at === address)?.[1] });
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('focus stays visible, and the page title names only the tab or source', async ({ open }) => {
+    const { page } = await open('/');
+    assert.equal((await assertAt(page, '/music')).title, 'Music · HEOS');
+    await openAlbum(page);
+    assert.equal((await assertAt(page, ALBUM.address)).title, 'Local Music · HEOS');
+    await page.goBack();
+    assert.equal((await assertAt(page, ARTIST.address)).title, 'Local Music · HEOS');
+    await page.goForward();
+    await assertAt(page, ALBUM.address);
+    await upArrow(page).focus();
+    await page.keyboard.press('Enter');
+    await assertAt(page, ARTIST.address);
+    for (const [tab, title] of [['now', 'Now Playing'], ['rooms', 'Rooms'], ['announce', 'Announce']]) {
+      await openTab(page, tab);
+      assert.equal((await assertAt(page, `/${tab}`)).title, `${title} · HEOS`);
+    }
+  });
+
+  // ------------------------------------------------------ separate profiles
+
+  const chooseProfile = async (page, name) => {
+    await openTab(page, 'music');
+    await page.locator('button.profilechip').click();
+    await page.locator('.sheet').getByRole('button', { name }).click();
+    await page.locator('button.profilechip', { hasText: name }).waitFor();
+  };
+
+  /** Nothing from the album or its artist may be on the page, in its title, or in this entry's address. */
+  async function assertNoTrace(page, when) {
+    const html = await page.evaluate(() => `${document.title}\n${decodeURIComponent(location.href)}\n${document.documentElement.outerHTML}`);
+    for (const secret of [ALBUM.name, ARTIST.name, ALBUM.track, 'album:3.1', 'artist:3']) {
+      assert.ok(!html.includes(secret), `"${secret}" is visible ${when}`);
+    }
+  }
+
+  scenario('Back never shows a kid the music an adult was browsing', async ({ open, createProfile }) => {
+    const kid = await createProfile('Kid', 'kid');
+    const { page, errors, requests } = await open('/');
+    await openAlbum(page);
+    await page.locator('#screen-music .rows .row', { hasText: ALBUM.track }).waitFor();
+    await chooseProfile(page, kid.name);
+    await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+    await assertNoTrace(page, 'after switching');
+
+    requests.length = 0;
+    for (let i = 0; i < 4; i += 1) {
+      await page.goBack();
+      await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+      await assertNoTrace(page, `after Back ${i + 1}`);
+    }
+    await page.goForward();
+    await assertAt(page, '/music', { level: 'Music' });
+    await assertNoTrace(page, 'after Forward');
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+    await assertNoTrace(page, 'after a reload');
+    assert.deepEqual(requests.filter(({ path }) => path.startsWith('/api/browse')), [], 'nothing from the adult is requested');
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('making the current profile a kid counts as someone else', async ({ open, createProfile }) => {
+    const profile = await createProfile('Sam', 'adult');
+    const { page } = await open('/', { profileId: profile.id });
+    await openAlbum(page);
+    await openTab(page, 'now');
+    const { entries } = await assertAt(page, '/now');
+    const changed = await fetch(`${BASE}/api/profiles/${profile.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'kid' }),
+    });
+    assert.equal(changed.status, 200);
+    await page.evaluate(async () => (await import('/js/store.js')).loadProfiles());
+
+    assert.equal((await assertAt(page, '/now')).entries, entries, 'the tab stays');
+    await assertNoTrace(page, 'on Now Playing');
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+    await assertNoTrace(page, 'after Back');
+  });
+
+  scenario('a different profile keeps its place in the tabs that are not Music', async ({ open, createProfile }) => {
+    const kid = await createProfile('Kid', 'kid');
+    const { page } = await open('/rooms');
+    await openTab(page, 'music');
+    await openLevel(page, 'Local Music');
+    await chooseProfile(page, kid.name);
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goBack();
+    await assertAt(page, '/rooms');
+    await openTab(page, 'music');
+    await openLevel(page, 'Local Music');
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music' });
+  });
+
+  scenario('opening the app after the profile changed elsewhere starts at the source list', async ({ open, createProfile }) => {
+    const kid = await createProfile('Kid', 'kid');
+    const { page } = await open('/');
+    await openAlbum(page);
+    await page.evaluate((id) => localStorage.setItem('heos.profileId', id), kid.id);
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+    await assertNoTrace(page, 'after the reload');
+  });
+
+  // ------------------------------------------------------ returning to a place as it was left
+
+  const requestsFor = (requests, start) => requests.filter(({ path }) => path.startsWith(start));
+  const scrollTop = (page) => page.locator('#screen-music .scroll').evaluate((el) => el.scrollTop);
+
+  /** Make Local Music → Songs a list of 250, served 100 at a time like the real thing. */
+  const longSongList = (page) =>
+    page.route(/\/api\/browse\?.*cid=songs/, async (route) => {
+      const start = Number(new URL(route.request().url()).searchParams.get('start') ?? 0);
+      const items = Array.from({ length: Math.min(100, 250 - start) }, (_, i) => ({
+        key: `s${start + i}`, name: `Song ${start + i + 1}`, type: 'song', sid: 1024, mid: `m${start + i}`, container: false, playable: true,
+      }));
+      await route.fulfill({ json: { items, total: 250, returned: items.length, options: [] } });
+    });
+
+  scenario('a long list comes back with its extra rows and scroll position, without loading again', async ({ open }) => {
+    const { page, errors, requests } = await open('/', { before: longSongList });
+    await openLevel(page, 'Local Music');
+    await openLevel(page, 'Songs');
+    await page.getByRole('button', { name: 'Load 100 more' }).click();
+    const rows = page.locator('#screen-music .rows .row');
+    await until(async () => (await rows.count()) === 200, { message: '200 rows' });
+    await page.locator('#screen-music .scroll').evaluate((el) => {
+      el.scrollTop = 3000;
+    });
+    requests.length = 0;
+
+    // Leave by tab, and by going up to the parent, and come back both ways.
+    await openTab(page, 'now');
+    await assertAt(page, '/now');
+    await page.goBack();
+    await assertAt(page, '/music/1024?cid=songs', { level: 'Songs' });
+    assert.equal(await rows.count(), 200);
+    assert.equal(await scrollTop(page), 3000, 'after Back from another tab');
+
+    await page.goBack();
+    await assertAt(page, '/music/1024', { level: 'Local Music' });
+    assert.equal(await scrollTop(page), 0);
+    await page.goForward();
+    await assertAt(page, '/music/1024?cid=songs', { level: 'Songs' });
+    assert.equal(await rows.count(), 200);
+    assert.equal(await scrollTop(page), 3000, 'after Forward');
+
+    await openTab(page, 'rooms');
+    await assertAt(page, '/rooms');
+    await openTab(page, 'music');
+    await assertAt(page, '/music/1024?cid=songs');
+    assert.equal(await scrollTop(page), 3000, 'after tapping Music');
+    assert.deepEqual(requestsFor(requests, '/api/browse'), []);
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('a newly opened level starts at the top', async ({ open }) => {
+    const { page } = await open('/');
+    await openLevel(page, 'Local Music');
+    await openLevel(page, 'Albums');
+    const body = page.locator('#screen-music .scroll');
+    await body.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    assert.ok((await scrollTop(page)) > 0, 'the list is long enough to scroll');
+    await page.locator('#screen-music .rows .row').last().click();
+    await page.locator('#screen-music .hero').waitFor();
+    await page.locator('#screen-music .rows .row').first().waitFor();
+    assert.equal(await scrollTop(page), 0);
+  });
+
+  scenario('a search comes back with its text, filter and results', async ({ open }) => {
+    const { page, requests } = await open('/');
+    await openLevel(page, 'Local Music');
+    await page.getByLabel('Search for').selectOption({ label: 'Artist' });
+    await page.getByLabel('Search Local Music').fill('mira');
+    const heading = page.locator('#screen-music .section-title', { hasText: 'results for' });
+    await heading.waitFor();
+    const before = await heading.innerText();
+    const filter = await page.getByLabel('Search for').inputValue();
+    await page.locator('#screen-music .rows .row', { hasText: ARTIST.name }).first().click();
+    await assertAt(page, ARTIST.address, { level: ARTIST.name, row: ALBUM.name });
+    requests.length = 0;
+
+    await page.goBack();
+    await assertAt(page, '/music/1024', { level: 'Local Music' });
+    assert.equal(await heading.innerText(), before);
+    assert.equal(await page.getByLabel('Search Local Music').inputValue(), 'mira');
+    assert.equal(await page.getByLabel('Search for').inputValue(), filter);
+    assert.deepEqual(requestsFor(requests, '/api/search'), []);
+    assert.deepEqual(requestsFor(requests, '/api/browse'), []);
+  });
+
+  scenario('a slow answer does not replace the level the user has moved to', async ({ open }) => {
+    let release;
+    const held = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { page, requests } = await open('/', {
+      before: (fresh) =>
+        fresh.route(/\/api\/browse\?.*cid=artists/, async (route) => {
+          await held;
+          await route.continue();
+        }),
+    });
+    await openLevel(page, 'Local Music');
+    await page.getByText('Artists', { exact: true }).click();
+    await assertAt(page, '/music/1024?cid=artists', { level: 'Artists' });
+    await page.goBack();
+    await assertAt(page, '/music/1024', { level: 'Local Music', row: 'Albums' });
+    await page.evaluate(() => {
+      document.querySelector('#screen-music .rows').dataset.mark = 'kept';
+    });
+    const answered = page.waitForResponse(/cid=artists/);
+    release();
+    await answered;
+    await page.waitForTimeout(100);
+    await assertAt(page, '/music/1024', { level: 'Local Music' });
+    assert.equal(await page.locator('#screen-music .rows').getAttribute('data-mark'), 'kept', 'the list was not redrawn');
+
+    requests.length = 0;
+    await page.goForward();
+    await assertAt(page, '/music/1024?cid=artists', { level: 'Artists', row: ARTIST.name });
+    assert.deepEqual(requestsFor(requests, '/api/browse'), [], 'the slow answer was kept');
+  });
+
+  scenario("a kid's list that was still being checked is refreshed on return", async ({ open, createProfile }) => {
+    const kid = await createProfile('Kid', 'kid');
+    let checking = 2;
+    const { page, requests } = await open('/', {
+      profileId: kid.id,
+      before: (fresh) =>
+        fresh.route(/\/api\/browse\?.*cid=songs/, async (route) => {
+          const names = checking ? ['First'] : ['First', 'Second', 'Third'];
+          const items = names.map((name) => ({ key: name, name, type: 'song', sid: 1024, mid: name, container: false, playable: true }));
+          await route.fulfill({ json: { items, total: 3, rawReturned: 3, hidden: 0, checking, options: [] } });
+        }),
+    });
+    await openLevel(page, 'Local Music');
+    await openLevel(page, 'Songs');
+    const rows = page.locator('#screen-music .rows .row');
+    assert.equal(await rows.count(), 1);
+    await openTab(page, 'rooms');
+    await assertAt(page, '/rooms');
+    checking = 0;
+    requests.length = 0;
+    await page.goBack();
+    await assertAt(page, '/music/1024?cid=songs', { level: 'Songs' });
+    await until(async () => (await rows.count()) === 3, { message: 'the checked songs to appear' });
+    assert.equal(requestsFor(requests, '/api/browse').length, 1);
+  });
+
+  // ------------------------------------------------------ reload and links
+
+  scenario('a reload keeps the tab, or the Music level with the way back up', async ({ open }) => {
+    const { page, errors } = await open('/');
+    for (const tab of ['rooms', 'now', 'announce', 'music']) {
+      await openTab(page, tab);
+      await page.reload({ waitUntil: 'networkidle' });
+      await assertAt(page, `/${tab}`);
+    }
+    for (const [address, level] of WAY_TO_ALBUM.slice(1)) {
+      await openLevel(page, level);
+      await page.reload({ waitUntil: 'networkidle' });
+      await assertAt(page, address, { level });
+      await page.locator('#screen-music .rows .row').first().waitFor();
+    }
+    await page.locator('#screen-music .rows .row', { hasText: ALBUM.track }).waitFor();
+    assert.equal(await page.locator('#screen-music .hero__title').innerText(), ALBUM.name);
+    assert.equal(await page.locator('#screen-music .hero__sub').first().innerText(), ARTIST.name);
+
+    for (const [address, level] of WAY_TO_ALBUM.slice(0, -1).reverse()) {
+      await upArrow(page).click();
+      await assertAt(page, address, { level });
+      await page.locator('#screen-music .rows .row').first().waitFor();
+    }
+    for (const [address, level] of WAY_TO_ALBUM.slice(1)) {
+      await page.goForward();
+      await assertAt(page, address, { level });
+    }
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('after a reload, going up works even when the parent is not the previous entry', async ({ open }) => {
+    const { page } = await open('/');
+    await openAlbum(page);
+    await openTab(page, 'now');
+    await openTab(page, 'music');
+    await assertAt(page, ALBUM.address);
+    await page.reload({ waitUntil: 'networkidle' });
+    for (const [address, level] of WAY_TO_ALBUM.slice(0, -1).reverse()) {
+      await upArrow(page).click();
+      await assertAt(page, address, { level });
+      await page.locator('#screen-music .rows .row').first().waitFor();
+    }
+  });
+
+  scenario("a Music level's address opens it in a new tab", async ({ open }) => {
+    const { page, errors } = await open(ALBUM.address);
+    await assertAt(page, ALBUM.address, { level: 'Local Music', row: ALBUM.track });
+    await upArrow(page).click();
+    await assertAt(page, '/music/1024', { level: 'Local Music', row: 'Artists' });
+    await page.getByLabel('Search Local Music').waitFor();
+    await upArrow(page).click();
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goBack();
+    await page.goBack();
+    await assertAt(page, ALBUM.address, { level: 'Local Music', row: ALBUM.track });
+
+    const { page: source } = await open('/music/1024');
+    await assertAt(source, '/music/1024', { level: 'Local Music', row: 'Artists' });
+    await source.getByLabel('Search Local Music').waitFor();
+    assert.deepEqual(errors, []);
+  });
+
+  /** A media server that is listed only inside Local Music, under its own source id, as on a real system. */
+  const SERVER = { name: 'Attic NAS', sid: -1234567 };
+  const atticServer = async (page) => {
+    await page.route(/\/api\/browse\?sid=1024(&|$)(?!.*cid=)/, (route) =>
+      route.fulfill({ json: { items: [{ key: 'nas', name: SERVER.name, type: 'heos_server', sid: SERVER.sid, container: true, playable: false }], total: 1, options: [] } }),
+    );
+    await page.route(new RegExp(`/api/browse\\?sid=${SERVER.sid}`), (route) => {
+      const inFolder = new URL(route.request().url()).searchParams.get('cid') === 'f/1?&';
+      const item = inFolder
+        ? { key: 't', name: 'Attic Song', type: 'song', sid: SERVER.sid, mid: 't', container: false, playable: true }
+        : { key: 'f', name: 'Vinyl Rips', type: 'container', sid: SERVER.sid, cid: 'f/1?&', container: true, playable: false };
+      return route.fulfill({ json: { items: [item], total: 1, options: [] } });
+    });
+  };
+
+  scenario('a server listed only inside Local Music can be reloaded and linked to', async ({ open }) => {
+    const { page, errors } = await open('/', { before: atticServer });
+    await openLevel(page, 'Local Music');
+    await openLevel(page, SERVER.name);
+    await openLevel(page, 'Vinyl Rips');
+    const { address } = await whereAmI(page);
+    assert.ok(address.startsWith(`/music/${SERVER.sid}?cid=`), address);
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertAt(page, address, { level: 'Vinyl Rips', row: 'Attic Song' });
+
+    const { page: linked } = await open(address, { before: atticServer });
+    await assertAt(linked, address, { level: SERVER.name, row: 'Attic Song' });
+    for (const [at, level] of [[`/music/${SERVER.sid}`, SERVER.name], ['/music/1024', 'Local Music'], ['/music', 'Music']]) {
+      await upArrow(linked).click();
+      await assertAt(linked, at, { level });
+    }
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('an unknown address or source opens the source list without adding an entry', async ({ open }) => {
+    for (const address of ['/nonsense', '/music/abc', '/music/999999', '/music/999999?cid=x']) {
+      const { page, errors } = await open(address, { before: (fresh) => fresh.goto('about:blank') });
+      const { entries } = await assertAt(page, '/music', { level: 'Music', row: 'Local Music' });
+      assert.equal(entries, 2, `${address}: about:blank and the app`);
+      assert.deepEqual(errors, [], address);
+    }
+  });
+
+  const retry = (page) => page.locator('#screen-music').getByRole('button', { name: 'Try again' });
+
+  scenario('a container that no longer exists says so, and the way up still works', async ({ open }) => {
+    const { page } = await open('/music/1024?cid=gone');
+    await assertAt(page, '/music/1024?cid=gone', { level: 'Local Music' });
+    await page.getByText('Could not load').waitFor();
+    await retry(page).waitFor();
+    await upArrow(page).click();
+    await assertAt(page, '/music/1024', { level: 'Local Music', row: 'Artists' });
+  });
+
+  scenario('a failed source lookup keeps the address and can be tried again', async ({ open }) => {
+    let failing = true;
+    const { page } = await open(`/music/${SERVER.sid}`, {
+      before: async (fresh) => {
+        await atticServer(fresh);
+        await fresh.route(/\/api\/browse\?sid=1024/, (route) =>
+          failing ? route.fulfill({ status: 502, json: { error: 'No answer' } }) : route.fallback(),
+        );
+      },
+    });
+    await assertAt(page, `/music/${SERVER.sid}`);
+    await page.getByText('No answer').waitFor();
+    failing = false;
+    await retry(page).click();
+    await assertAt(page, `/music/${SERVER.sid}`, { level: SERVER.name, row: 'Vinyl Rips' });
+  });
+
+  scenario('an unreachable system keeps the address, and the level opens once it is back', async ({ open }) => {
+    for (const [saved, level] of [[false, 'Local Music'], [true, ALBUM.name]]) {
+      let down = false;
+      const { page } = await open(saved ? '/' : '/rooms', {
+        before: (fresh) =>
+          fresh.route(/\/api\/(sources|browse|players|status)/, (route) =>
+            down ? route.fulfill({ status: 503, json: { error: 'Not connected' } }) : route.fallback(),
+          ),
+      });
+      if (saved) await openAlbum(page);
+      down = true;
+      if (saved) await page.reload({ waitUntil: 'networkidle' });
+      else await page.goto(BASE + ALBUM.address, { waitUntil: 'networkidle' });
+      assert.equal((await whereAmI(page)).address, ALBUM.address);
+      down = false;
+      await page.evaluate(async () => (await import('/js/store.js')).refreshSources());
+      await assertAt(page, ALBUM.address, { level, row: ALBUM.track });
+    }
+  });
+
+  // ------------------------------------------------------ sheets
+
+  const streamUrl = (page) => page.getByRole('textbox', { name: 'Stream URL' });
+  const sheet = (page) => page.locator('.sheet');
+  const commands = (requests) => requests.filter(({ method }) => method !== 'GET');
+
+  scenario('Back and Forward close an open menu and leave the screen alone', async ({ open }) => {
+    const { page, errors, requests } = await open('/');
+    await openAlbum(page);
+    await page.goBack();
+    await assertAt(page, ARTIST.address, { level: ARTIST.name });
+    const { entries } = await whereAmI(page);
+
+    for (const [name, move] of [['Back', -1], ['Forward', 1], ['two steps back', -2]]) {
+      await page.locator('#screen-music').getByRole('button', { name: 'More options' }).click();
+      await sheet(page).waitFor();
+      await page.evaluate((delta) => history.go(delta), move);
+      await sheetClosed(page);
+      await page.waitForTimeout(100);
+      assert.equal((await assertAt(page, ARTIST.address, { level: ARTIST.name, row: ALBUM.name })).entries, entries, name);
+    }
+
+    // History is intact: the next presses move as usual, in both directions.
+    await page.goForward();
+    await assertAt(page, ALBUM.address, { level: ALBUM.name });
+    await page.goBack();
+    await page.goBack();
+    await assertAt(page, '/music/1024?cid=artists', { level: 'Artists' });
+    assert.deepEqual(commands(requests), []);
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('closing a menu with Back keeps the scroll position', async ({ open }) => {
+    const { page } = await open('/', { before: longSongList });
+    await openLevel(page, 'Local Music');
+    await openLevel(page, 'Songs');
+    await page.locator('#screen-music .scroll').evaluate((el) => {
+      el.scrollTop = 1200;
+    });
+    await page.getByRole('button', { name: 'Options for Song 25', exact: true }).evaluate((button) => button.click());
+    await sheet(page).waitFor();
+    await page.evaluate(() => history.back());
+    await sheetClosed(page);
+    await page.waitForTimeout(100);
+    await assertAt(page, '/music/1024?cid=songs', { level: 'Songs' });
+    assert.equal(await scrollTop(page), 1200);
+  });
+
+  scenario('Back closes a form without sending it', async ({ open }) => {
+    const { page, requests } = await open('/rooms');
+    await openTab(page, 'music');
+    for (const text of ['', 'not a url', 'http://stream.example.com/live.mp3']) {
+      await page.getByRole('button', { name: 'Play a stream URL' }).click();
+      await streamUrl(page).fill(text);
+      await page.evaluate(() => history.back());
+      await sheetClosed(page);
+      await page.waitForTimeout(100);
+      await assertAt(page, '/music', { level: 'Music' });
+    }
+    assert.deepEqual(commands(requests), []);
+    await page.goBack();
+    await assertAt(page, '/rooms');
+  });
+
+  scenario('Back does nothing while a form is being sent, and the form finishes as usual', async ({ open }) => {
+    let release;
+    let status;
+    const url = 'http://stream.example.com/live.mp3';
+    const { page } = await open('/rooms', {
+      before: (fresh) =>
+        fresh.route('**/api/play-url', async (route) => {
+          await new Promise((resolve) => {
+            release = resolve;
+          });
+          await route.fulfill({ status, json: status === 200 ? { ok: true } : { error: 'No room' } });
+        }),
+    });
+    await openTab(page, 'music');
+    await page.getByRole('button', { name: 'Play a stream URL' }).click();
+    await streamUrl(page).fill(url);
+
+    for (status of [502, 200]) {
+      release = null;
+      await sheetButton(page, 'Play').click();
+      await until(() => release, { message: 'the request to be held' });
+      await page.evaluate(() => history.back());
+      await page.waitForTimeout(150);
+      assert.equal(await streamUrl(page).inputValue(), url, 'the form is still open');
+      await assertAt(page, '/music', { level: 'Music' });
+      release();
+      if (status === 502) await page.locator('.toast', { hasText: 'No room' }).waitFor();
+    }
+    await sheetClosed(page);
+    await assertAt(page, '/now');
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goBack();
+    await assertAt(page, '/rooms');
+  });
+
+  scenario('a refused form can be closed with Back', async ({ open }) => {
+    const { page } = await open('/rooms', {
+      before: (fresh) => fresh.route('**/api/play-url', (route) => route.fulfill({ status: 502, json: { error: 'No room' } })),
+    });
+    await openTab(page, 'music');
+    await page.getByRole('button', { name: 'Play a stream URL' }).click();
+    await streamUrl(page).fill('http://stream.example.com/live.mp3');
+    await sheetButton(page, 'Play').click();
+    await page.locator('.toast', { hasText: 'No room' }).waitFor();
+    await until(async () => sheetButton(page, 'Play').isEnabled(), { message: 'the form to be ready again' });
+    await page.evaluate(() => history.back());
+    await sheetClosed(page);
+    await assertAt(page, '/music', { level: 'Music' });
   });
 });

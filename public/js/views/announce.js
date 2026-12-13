@@ -73,7 +73,7 @@ export class AnnounceView {
     this.recordingSeconds = 0;
     this.sending = false;
 
-    this.element = h('section.screen', { id: 'screen-announce' });
+    this.element = h('section.screen', { id: 'screen-announce', tabindex: '-1' });
     this.header = h('header.header', null, h('div.header__title', null, 'Announce', h('span.header__sub', null, 'Say something to any room')));
     this.modes = h('div.segmented', { role: 'tablist', 'aria-label': 'How to make the announcement' });
     this.composer = h('div.announce__composer');

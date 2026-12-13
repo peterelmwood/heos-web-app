@@ -39,7 +39,7 @@ function promptSaveQueue(pid) {
 
 export class NowPlayingView {
   constructor() {
-    this.element = h('section.screen', { id: 'screen-now' });
+    this.element = h('section.screen', { id: 'screen-now', tabindex: '-1' });
     this.header = h('header.header');
     this.body = h('div.np');
     this.element.append(this.header, this.body);

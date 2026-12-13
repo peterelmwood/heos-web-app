@@ -1,0 +1,144 @@
+/**
+ * Addresses and browser history.
+ *
+ * The only code that touches `window.history`. It knows nothing about the DOM
+ * or the store: `app.js` tells it when the user opened a screen, and it tells
+ * `app.js` which screen Back or Forward landed on.
+ */
+
+const TABS = ['rooms', 'music', 'now', 'announce'];
+
+/**
+ * @typedef {{tab: string, sid?: number, cid?: string}} Route
+ * @typedef {{index: number, viewer: string, path: object[], parentIsPrevious: boolean}} Entry
+ */
+
+/**
+ * The screen an address names, or null if it names none.
+ *
+ * @param {string} address path and query; a `#` part is ignored
+ * @returns {Route | null}
+ */
+export function parseRoute(address) {
+  const [, path, query] = /^([^?#]*)(?:\?([^#]*))?/.exec(address);
+  const trimmed = path.replace(/\/$/, '');
+  if (trimmed === '') return { tab: 'music' };
+  if (TABS.includes(trimmed.slice(1)) && trimmed.startsWith('/')) return { tab: trimmed.slice(1) };
+
+  const sid = Number(/^\/music\/(-?\d+)$/.exec(trimmed)?.[1] ?? NaN);
+  if (!Number.isSafeInteger(sid)) return null;
+  const cid = new URLSearchParams(query ?? '').get('cid');
+  return cid ? { tab: 'music', sid, cid } : { tab: 'music', sid };
+}
+
+/** @param {Route} route */
+export function formatRoute({ tab, sid, cid }) {
+  if (tab !== 'music' || sid === undefined) return `/${tab}`;
+  return `/music/${sid}${cid ? `?${new URLSearchParams({ cid })}` : ''}`;
+}
+
+/** The entry saved in `history.state`, or null if the app did not write it. */
+function readEntry(state) {
+  if (state?.app !== 'heos' || !Number.isInteger(state.index) || typeof state.viewer !== 'string' || !Array.isArray(state.path)) {
+    return null;
+  }
+  return { index: state.index, viewer: state.viewer, path: state.path, parentIsPrevious: state.parentIsPrevious === true };
+}
+
+/**
+ * @param {object} options
+ * @param {Window} options.window
+ * @param {(route: Route, entry: Entry) => void} options.show display the screen Back or Forward landed on.
+ *   It may call `replace`, but must not call `push`.
+ * @param {() => boolean} [options.intercept] called first; true keeps the user where they are
+ */
+export function createRouter({ window, show, intercept = () => false }) {
+  const { history, location } = window;
+  /** @type {Entry} the entry on screen */
+  let current = { index: 0, viewer: '', path: [], parentIsPrevious: false };
+  /** True between an intercepted move and the browser being back on `current`. */
+  let returning = false;
+  let waiting = [];
+  /** True between `back()` and the move it causes, so that a double tap goes back once. */
+  let goingBack = false;
+
+  const write = (method, route, entry) => {
+    goingBack = false;
+    current = entry;
+    history[method]({ app: 'heos', ...entry }, '', formatRoute(route));
+  };
+
+  /** Run now, or once the browser is back on the entry that is on screen. */
+  const whenSettled = (action) => {
+    if (returning) waiting.push(action);
+    else action();
+  };
+
+  const readRoute = () => parseRoute(location.pathname + location.search) ?? { tab: 'music' };
+
+  function onPopState({ state }) {
+    goingBack = false;
+    const saved = readEntry(state);
+    // Without saved state the user changed the address by hand, which adds an entry after this one.
+    const entry = saved ?? { index: current.index + 1, viewer: current.viewer, path: [], parentIsPrevious: false };
+
+    if (returning) {
+      returning = false;
+      const actions = waiting;
+      waiting = [];
+      if (entry.index === current.index) {
+        for (const action of actions) action();
+        return;
+      }
+      // Back or Forward was pressed again before the return finished. It wins over anything still waiting.
+    } else if (intercept()) {
+      returning = true;
+      history.go(current.index - entry.index);
+      return;
+    }
+
+    const route = readRoute();
+    if (saved) current = entry;
+    else write('replaceState', route, entry);
+    show(route, entry);
+  }
+
+  return {
+    get current() {
+      return current;
+    },
+
+    /** The screen the current address names. */
+    get route() {
+      return readRoute();
+    },
+
+    /** Read the address the page was opened with, and start following Back and Forward. */
+    start(viewer) {
+      const route = readRoute();
+      const saved = readEntry(history.state);
+      if (saved) current = saved;
+      else write('replaceState', route, { index: 0, viewer, path: [], parentIsPrevious: false });
+      window.addEventListener('popstate', onPopState);
+      return { route, entry: current, restored: Boolean(saved) };
+    },
+
+    /** Add an entry for a screen the user opened. */
+    push(route, { viewer, path, parentIsPrevious = false }) {
+      whenSettled(() => write('pushState', route, { index: current.index + 1, viewer, path, parentIsPrevious }));
+    },
+
+    /** Rewrite the current entry without adding one. */
+    replace(route, { viewer, path }) {
+      whenSettled(() => write('replaceState', route, { index: current.index, viewer, path, parentIsPrevious: false }));
+    },
+
+    back() {
+      whenSettled(() => {
+        if (goingBack) return;
+        goingBack = true;
+        history.back();
+      });
+    },
+  };
+}

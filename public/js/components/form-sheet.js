@@ -6,7 +6,7 @@
  */
 
 import { debounce, h } from '../dom.js';
-import { closeSheet, sheetButton, showSheet } from './sheet.js';
+import { closeSheet, setSheetBusy, sheetButton, showSheet } from './sheet.js';
 
 /** How long typing must pause before a field explains what is wrong with it. */
 const EXPLAIN_AFTER_MS = 600;
@@ -34,12 +34,14 @@ export function showFormSheet({ title, subtitle, fields: specs, actions, onDone 
   const submit = async (action) => {
     if (sending || !isValid()) return;
     sending = true;
+    setSheetBusy(sheet, true);
     update();
     let done = false;
     try {
       done = Boolean(await action.submit(Object.fromEntries(fields.map((field) => [field.name, field.value()]))));
     } finally {
       sending = false;
+      setSheetBusy(sheet, false);
       update();
     }
     // Dismissed meanwhile: whatever is on screen now is not ours to close.
