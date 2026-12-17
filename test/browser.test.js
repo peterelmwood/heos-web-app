@@ -1162,7 +1162,11 @@ describe('forms accept only valid input', { skip: process.env.HEOS_SKIP_BROWSER_
   test('the not-connected screen asks with the same form, and dismissing it sends nothing', async (t) => {
     if (!browser) return t.skip('no Chromium available');
     const { page, sent } = await openForForms({
-      before: (fresh) => fresh.route('**/api/status', (route) => route.fulfill({ json: { connected: false, mode: 'disconnected', discovered: [] } })),
+      before: async (fresh) => {
+        await fresh.route('**/api/status', (route) => route.fulfill({ json: { connected: false, mode: 'disconnected', discovered: [] } }));
+        // The server also sends its real status over this socket, which would hide the screen again.
+        await fresh.routeWebSocket('**/ws', () => {});
+      },
     });
     try {
       page.on('dialog', (dialog) => dialog.dismiss());
