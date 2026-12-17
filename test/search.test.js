@@ -274,6 +274,12 @@ describe('reading a library', () => {
     assert.deepEqual(songs.map(({ sid, cid, mid }) => `${sid} ${cid} ${mid}`), ['7 a x', '7 a y', '7 b z']);
   });
 
+  test('songs that share a media id in different folders are all kept', async () => {
+    const tree = { root: [folder('a'), folder('b')], a: [song(1, { name: 'One' })], b: [song(1, { name: 'Two' }), song(1, { name: 'One' })] };
+    const { songs } = await readAll(fakeBrowse(tree).browse, 7);
+    assert.deepEqual(songs.map(({ cid, name }) => `${cid} ${name}`), ['a One', 'b Two']);
+  });
+
   test('folders that contain each other, and a page that repeats itself, come to an end', async () => {
     const tree = { root: [folder('a')], a: [folder('b'), folder('a')], b: [folder('a'), song('x')] };
     const { browse, reads } = fakeBrowse(tree);
@@ -436,8 +442,12 @@ describe('song search', () => {
     assert.deepEqual(tidal.items.map(({ cid }) => cid), ['SEARCHED_TRACKS-bo & co', 'own']);
     assert.deepEqual([tidal.reading, tidal.list, tidal.next, tidal.more], [null, null, 3, false]);
     assert.equal((await songs.search({ sid: 7, query: 'x' })).items[0].cid, undefined);
-    assert.equal(songs.known(TIDAL, '1').name, 'Song 1');
-    assert.equal(songs.known(7, '1'), undefined, 'a media id says nothing about another source');
+    const cid = 'SEARCHED_TRACKS-bo & co';
+    assert.equal(songs.known({ sid: TIDAL, cid, mid: '1' }).name, 'Song 1');
+    assert.equal(songs.known({ sid: 7, mid: '3' }).name, 'Song 3');
+    assert.equal(songs.known({ sid: 7, cid, mid: '1' }), undefined, 'a media id says nothing about another source');
+    assert.equal(songs.known({ sid: TIDAL, cid: 'album', mid: '1' }), undefined, 'nor about another container');
+    assert.equal(songs.known({ sid: TIDAL, mid: '1' }), undefined, 'nor without one');
   });
 
   test('a service is asked for one page at a time, and only the last 5,000 of its songs are remembered', async () => {
@@ -448,8 +458,9 @@ describe('song search', () => {
     const last = await songs.search({ sid: TIDAL, query: 'song', start: 100, limit: 50 });
     assert.deepEqual([last.items.length, last.next, last.more], [20, 120, false]);
     songs.remember(songsNumbered(1000, 4990).map((item) => ({ ...item, sid: TIDAL })));
-    assert.equal(songs.known(TIDAL, '0'), undefined);
-    assert.ok(songs.known(TIDAL, '119'));
+    const cid = 'SEARCHED_TRACKS-song';
+    assert.equal(songs.known({ sid: TIDAL, cid, mid: '0' }), undefined);
+    assert.ok(songs.known({ sid: TIDAL, cid, mid: '119' }));
   });
 
   test('matches arrive while a library is read, in an order that does not change', async () => {
@@ -600,14 +611,21 @@ describe('song search', () => {
     const [amazon, playlists] = [await settled(songs, AMAZON), await settled(songs, PLAYLISTS)];
     await songs.search({ sid: TIDAL, query: 'song' });
 
+    const [a, p, t] = [
+      { sid: AMAZON, cid: 'library/', mid: 'a' },
+      { sid: PLAYLISTS, mid: 'p' },
+      { sid: TIDAL, cid: 'SEARCHED_TRACKS-song', mid: 't' },
+    ];
+    assert.ok(songs.known(p));
+
     songs.forget(PLAYLISTS);
-    assert.equal(songs.known(PLAYLISTS, 'p'), undefined);
-    assert.ok(songs.known(AMAZON, 'a') && songs.known(TIDAL, 't'));
+    assert.equal(songs.known(p), undefined);
+    assert.ok(songs.known(a) && songs.known(t));
     assert.notEqual((await settled(songs, PLAYLISTS)).list, playlists.list);
     assert.equal((await settled(songs, AMAZON)).list, amazon.list);
 
     songs.forget();
-    assert.equal(songs.known(AMAZON, 'a') ?? songs.known(TIDAL, 't'), undefined);
+    assert.equal(songs.known(a) ?? songs.known(t), undefined);
 
     client.trees[AMAZON]['library/'] = songsNumbered(0, 1000);
     await songs.search({ sid: AMAZON, query: 'song' });
@@ -860,6 +878,14 @@ describe('searching in the browser', () => {
     assert.deepEqual([group(1).state, of(1).start, of(1).limit], ['searching', 50, 50]);
     await of(1).answer({ ...answer(withSid(1, songsNumbered(45, 10))), next: 60 });
     assert.deepEqual(mids(group(1)), songsNumbered(0, 55).map(({ mid }) => mid));
+  });
+
+  test('different songs with the same media id are all shown', async () => {
+    const { search, of, group } = setUp();
+    search.run({ query: 'x', sources: [library(10)] });
+    const found = [song(1, { name: 'One', cid: 'a' }), song(1, { name: 'Two', cid: 'b' }), song(1, { name: 'One', cid: 'c' })];
+    await of(10).answer(answer(withSid(10, found), { list: 1 }));
+    assert.deepEqual(group(10).items.map(({ cid }) => cid), ['a', 'b']);
   });
 
   test('after a failed "Show more" nothing is asked for until the user says so', async () => {

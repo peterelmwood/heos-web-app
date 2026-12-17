@@ -7,6 +7,7 @@
  */
 
 import { MAX_SEARCH_TEXT, checkSearchName } from './checks.js';
+import { sameSongKey } from './match.js';
 
 /** How many more songs a group shows at a time. The server sends at most this many at once. */
 const PAGE = 50;
@@ -39,8 +40,6 @@ export function defaultSearchName(query, others) {
     if (checkSearchName(name, others) === null) return name;
   }
 }
-
-const songKey = (song) => `${song.sid}|${song.mid}`;
 
 const setDefaultTimer = (action, ms) => {
   const timer = setTimeout(action, ms);
@@ -168,7 +167,7 @@ export function createSongSearch({ api, onChange = () => {}, setTimer = setDefau
 
   function add(job, songs) {
     for (const song of songs) {
-      const key = songKey(song);
+      const key = sameSongKey(song);
       if (job.keys.has(key)) continue;
       job.keys.add(key);
       job.group.items.push(song);

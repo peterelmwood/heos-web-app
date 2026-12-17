@@ -7,7 +7,7 @@
 | `heos/search-lines.js` | `SearchLines({ host, port, size = 4, idleMs = 60_000 })` | `run(path, attrs, { signal })` sends on a free line, in arrival order, and resolves like `HeosConnection.send`. Rejects with an `AbortError` when the signal fires. `close()` closes every line and rejects what is waiting |
 | `heos/client.js` | `browse()`, `search()` | Accept `{ background: true, signal }` as a second argument to use the lines. `search()` and `searchAll()` always use them |
 | `library/reader.js` | `readSongs(browse, source, { onSongs, stopped, maxSongs, maxPages })` | Reads a source as in research.md sections 2 and 3. Resolves with `{ truncated }` |
-| `library/search.js` | `SongSearch({ getClient, now })` | `sources()`, `search({ sid, query, start, signal })`, `refresh(sid)`, `known(sid, mid)`, `forget(sid?)`. Reads at most two pages at once, and sources being read take turns |
+| `library/search.js` | `SongSearch({ getClient, now })` | `sources()`, `search({ sid, query, start, signal })`, `refresh(sid)`, `known({ sid, cid, mid })`, `forget(sid?)`. Reads at most two pages at once, and sources being read take turns |
 | `library/queue-songs.js` | `queueSongs(client, { pid, songs, action })` | Resolves with `{ queued, failed }`. Throws only if nothing was queued |
 | `searches/searches.js` | `Searches(file)` | `load()`, `list(owner)`, `create(owner, …)`, `rename(owner, id, name)`, `remove(owner, id)`, `removeOwner(owner)` |
 

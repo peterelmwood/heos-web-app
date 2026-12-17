@@ -1,5 +1,5 @@
 /**
- * Comparing what someone typed with titles, artists and albums.
+ * Comparing what someone typed with titles, artists and albums, and songs with each other.
  *
  * Used by the browser and by the server's library search, so it must stay free of DOM and Node APIs.
  */
@@ -32,6 +32,12 @@ export function findMatch(text, query) {
 }
 
 const fieldsOf = (song) => [song.name, song.artist, song.album].map((value) => String(value ?? ''));
+
+/**
+ * Equal for two entries that are the same song, such as one in "Tracks" and in a playlist. A media id alone does not
+ * tell: it is only unique within its container, so another folder may use it for another song.
+ */
+export const sameSongKey = (song) => [song.sid, song.mid, ...fieldsOf(song)].join('\n');
 
 /** Folding is the slow part, and a library is searched many times. */
 const foldedFields = new WeakMap();

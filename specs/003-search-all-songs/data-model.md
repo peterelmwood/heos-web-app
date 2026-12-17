@@ -19,7 +19,7 @@ In server memory, one per source.
 | Field | Type | Rule |
 |---|---|---|
 | `id` | number | Different for every reading. Tells the browser that the list was replaced |
-| `songs` | Song[] | In the order found, one per `mid`, at most 20,000 |
+| `songs` | Song[] | In the order found, at most 20,000. Entries with the same `mid`, title, artist and album are one song |
 | `state` | string | `reading`, `ready` or `failed` |
 | `truncated` | boolean | True if a limit ended the reading |
 | `error` | string, optional | Only with `failed` |

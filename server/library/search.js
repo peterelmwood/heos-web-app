@@ -35,7 +35,8 @@ const NO_SONGS = new Map([
 ]);
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
-const songKey = (sid, mid) => `${sid}|${mid}`;
+/** What the speaker is told to play. A media id is only unique within its container. */
+const songKey = ({ sid, cid, mid }) => `${sid}|${cid ?? ''}|${mid}`;
 
 export class SongSearch {
   #getClient;
@@ -201,7 +202,7 @@ export class SongSearch {
     const onSongs = (songs) => {
       for (const song of songs) {
         list.songs.push(song);
-        list.byKey.set(songKey(song.sid, song.mid), song);
+        list.byKey.set(songKey(song), song);
       }
     };
     const end = (result) => {
@@ -263,7 +264,7 @@ export class SongSearch {
   remember(songs) {
     for (const song of songs) {
       if (song.type !== 'song' || !song.mid) continue;
-      const key = songKey(song.sid, song.mid);
+      const key = songKey(song);
       this.#remembered.delete(key);
       this.#remembered.set(key, song);
     }
@@ -273,12 +274,16 @@ export class SongSearch {
     }
   }
 
-  /** A song as its source described it, if it has been found before. Never what a browser says it is. */
-  known(sid, mid) {
-    const key = songKey(sid, mid);
+  /**
+   * A song as its source described it, if it has been found before in that container. Never what a browser says it is.
+   *
+   * @param {{sid: number, cid?: string, mid: string}} song
+   */
+  known(song) {
+    const key = songKey(song);
     for (const { current, next } of this.#lists.values()) {
-      const song = current.byKey.get(key) ?? next?.byKey.get(key);
-      if (song) return song;
+      const found = current.byKey.get(key) ?? next?.byKey.get(key);
+      if (found) return found;
     }
     return this.#remembered.get(key);
   }

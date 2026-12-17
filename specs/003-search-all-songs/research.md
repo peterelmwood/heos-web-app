@@ -59,7 +59,8 @@ would find the first 100 songs only.
   the playlists, artists or folders that mostly repeat it. Others go to the back.
 - Within a container, stop at an empty page, or when a page is shorter than asked **and** the total agrees.
   A full page always means another read, because the total cannot be trusted.
-- Keep one entry per `mid`, with the `cid` of the list it was first found in.
+- Keep one entry per song, with the `cid` of the list it was first found in. A `mid` is only unique within its
+  container, so entries are the same song only if their title, artist and album are equal too.
 
 `More..` is never matched by name, since the wording may be translated.
 
@@ -155,7 +156,7 @@ Play Next has to read the queue. On a stopped AVR-S970H that takes 20 s, and fai
 does not work for a `SEARCHED_TRACKS-…` container, and would read up to 100 pages of a long library.
 
 **Decision**: the server remembers songs it has returned: the library lists, and the last 5,000 from service
-searches, by `sid` and `mid`. A kid's play uses that record first, then the container lookup. The new route
+searches, by `sid`, `cid` and `mid`. A kid's play uses that record first, then the container lookup. The new route
 never trusts a title in the request. If neither finds the song, it is refused with "Search again to play this".
 
 ## 11. Saved searches

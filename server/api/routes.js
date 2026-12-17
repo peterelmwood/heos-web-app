@@ -262,7 +262,7 @@ export function createApiRouter() {
     const client = manager.require();
 
     if (isKid(req)) {
-      res.json(await playForKid({ client, content, known: (...song) => songSearch.known(...song), body: req.body, waitMs: kidPlayWaitMs() }));
+      res.json(await playForKid({ client, content, known: (song) => songSearch.known(song), body: req.body, waitMs: kidPlayWaitMs() }));
       return;
     }
 

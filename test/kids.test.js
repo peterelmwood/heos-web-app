@@ -471,10 +471,13 @@ describe('kid playback gate (server)', () => {
       const blocked = all.find((item) => item.name === 'Afterparty');
       const allowed = settled.items[0];
       await call('DELETE', `/players/${pid}/queue`);
-      for (const lie of [{}, { name: allowed.name, artist: allowed.artist, album: allowed.album }, { cid: undefined, name: allowed.name }, { cid: 'library/tracks/' }]) {
+      for (const lie of [{}, { name: allowed.name, artist: allowed.artist, album: allowed.album }, { cid: undefined, name: allowed.name }]) {
         const refused = await kid('POST', '/play', { pid, sid, cid: blocked.cid, mid: blocked.mid, name: 'Afterparty', action: 'PLAY_NOW', ...lie });
         assert.equal(refused.status, 403, JSON.stringify(lie));
       }
+      // Naming another container: the song there is judged, or the source does not know that container.
+      const elsewhere = await kid('POST', '/play', { pid, sid, cid: 'library/tracks/', mid: blocked.mid, action: 'PLAY_NOW' });
+      assert.equal(elsewhere.status, sid === AMAZON ? 403 : 400);
       assert.deepEqual(await titles(), []);
       const played = await kid('POST', '/play', { pid, sid, cid: allowed.cid, mid: allowed.mid, action: 'PLAY_NOW' });
       assert.deepEqual([played.status, played.body.played], [200, 'song']);
@@ -576,14 +579,34 @@ describe('playForKid (unit)', () => {
 
   test('a song found by a search is played without reading its container again', async () => {
     const client = { ...fakeClient({}), browse: async () => assert.fail('must not browse') };
-    const known = (sid, mid) => ({ ...song('Real Name'), sid, mid, cid: 'SEARCHED-x' });
-    const body = { pid: 1, sid: 10, mid: 'm1', name: 'Sweet Lullaby', action: 'PLAY_NOW' };
+    const known = ({ sid, cid, mid }) => ({ ...song('Real Name'), sid, mid, cid });
+    const body = { pid: 1, sid: 10, cid: 'SEARCHED-x', mid: 'm1', name: 'Sweet Lullaby', action: 'PLAY_NOW' };
     await playForKid({ client, content: fakeContent({}), known, body });
     assert.deepEqual(client.added.map(({ cid, mid }) => [cid, mid]), [['SEARCHED-x', 'm1']]);
     await assert.rejects(
       playForKid({ client, content: fakeContent({ 'Real Name': 'blocked' }), known, body }),
       (error) => error.statusCode === 403,
     );
+  });
+
+  test('an allowed song says nothing about a blocked one with the same media id in another container', async () => {
+    const client = fakeClient({ loud: [song('Blocked', { mid: '1' })] });
+    const found = { ...song('Allowed', { mid: '1' }), cid: 'quiet' };
+    const known = ({ cid, mid }) => (cid === found.cid && mid === found.mid ? found : undefined);
+    const content = fakeContent({ Blocked: 'blocked' });
+    const play = (cid) => playForKid({ client, content, known, body: { pid: 1, sid: 1, cid, mid: '1', action: 'PLAY_NOW' } });
+    await assert.rejects(play('loud'), (error) => error.statusCode === 403);
+    assert.deepEqual(client.added, []);
+    await play('quiet');
+    assert.deepEqual(client.added.map(({ cid }) => cid), ['quiet']);
+  });
+
+  test('the song that was checked is the one that is queued, also from a folder inside the container', async () => {
+    const inner = { name: 'inner', cid: 'inner', container: true, type: 'album', sid: 1 };
+    const client = fakeClient({ top: [inner, song('Blocked', { mid: '1' })], inner: [song('Allowed', { mid: '1' })] });
+    const body = { pid: 1, sid: 1, cid: 'top', mid: '1', action: 'PLAY_NOW' };
+    await playForKid({ client, content: fakeContent({ Blocked: 'blocked' }), body });
+    assert.deepEqual(client.added.map(({ cid, mid }) => [cid, mid]), [['inner', '1']]);
   });
 
   test('a source that returns short pages is walked to its total, and a song on page 3 is found', async () => {

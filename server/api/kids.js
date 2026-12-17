@@ -130,8 +130,9 @@ async function findSong(client, { sid, cid, mid }) {
  * The kid version of `POST /play`. Songs and containers are only played when
  * every song is allowed; throws `statusCode 403` errors otherwise.
  *
- * `known(sid, mid)` gives a song as its source described it, if the server has
- * found it before. What the request says about a song is never believed.
+ * `known({ sid, cid, mid })` gives a song as its source described it, if the
+ * server has found it in that container before. What the request says about a
+ * song is never believed.
  */
 export async function playForKid({ client, content, known = () => undefined, body, waitMs = KID_PLAY_WAIT_MS }) {
   const { pid, sid, cid, mid, action = 'PLAY_NOW', name, artist, isStation, input } = body ?? {};
@@ -152,11 +153,12 @@ export async function playForKid({ client, content, known = () => undefined, bod
 
   if (mid) {
     // Found by a search? Then there is no need to read its container, which may be a long list, or search results.
-    const song = known(sid, mid) ?? (cid ? await findSong(client, { sid, cid, mid }) : undefined);
+    const song = known({ sid, cid, mid }) ?? (cid ? await findSong(client, { sid, cid, mid }) : undefined);
     if (!song) throw refusal(SEARCH_AGAIN);
     await checkWithin(content, [song], waitMs);
     if (!allowedNow(content, song)) throw refusal(NOT_AVAILABLE);
-    await client.addToQueue({ pid, sid, cid: cid ?? song.cid, mid, aid });
+    // Queue the song that was checked, by its own ids: the requested container may use this media id for another song.
+    await client.addToQueue({ pid, sid: song.sid ?? sid, cid: song.cid, mid, aid });
     return { ok: true, played: 'song' };
   }
 

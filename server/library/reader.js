@@ -7,6 +7,7 @@
  */
 
 import { SOURCE_IDS } from '../heos/protocol.js';
+import { sameSongKey } from '../../public/js/match.js';
 
 export const MAX_SONGS = 20_000;
 export const MAX_PAGES = 500;
@@ -70,14 +71,15 @@ export async function readSongs(browse, source, { onSongs, stopped = () => false
           inside.push({ sid: item.sid ?? sid, cid: item.cid });
         } else if (item.type === 'song' && item.mid) {
           hasSongs = true;
-          const mid = String(item.mid);
-          if (songs.has(mid)) continue;
+          const song = { ...item, mid: String(item.mid), sid: item.sid ?? sid, cid: item.cid ?? cid };
+          const key = sameSongKey(song);
+          if (songs.has(key)) continue;
           if (songs.size >= maxSongs) {
             full = true;
             break;
           }
-          songs.add(mid);
-          found.push({ ...item, mid, sid: item.sid ?? sid, cid: item.cid ?? cid });
+          songs.add(key);
+          found.push(song);
         }
       }
       if (found.length) onSongs(found);
