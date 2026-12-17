@@ -241,6 +241,11 @@ export class MockHeosDevice extends EventEmitter {
 
   #handleSocket(socket) {
     socket.setEncoding('utf8');
+    // Send each reply at once. With Nagle's algorithm on, Linux holds back a
+    // reply written with no request in between (a late `get_queue` answer
+    // after its "command under process") until the client's delayed ACK,
+    // about 40 ms later.
+    socket.setNoDelay(true);
     this.sockets.add(socket);
     let buffer = '';
     socket.on('data', (chunk) => {
