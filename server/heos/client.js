@@ -9,6 +9,7 @@
 import { EventEmitter } from 'node:events';
 import { HeosConnection } from './connection.js';
 import { ADD_CRITERIA, SOURCE_IDS } from './protocol.js';
+import { SearchLines } from './search-lines.js';
 
 // HEOS is inconsistent: containers use "yes"/"no", availability uses "true"/"false".
 const yes = (value) => value === 'yes' || value === 'true' || value === 'on' || value === true;
@@ -122,6 +123,8 @@ export class HeosClient extends EventEmitter {
     super();
     this.host = host;
     this.connection = new HeosConnection({ host, port });
+    /** For slow work, so that it never holds up a command on `connection`. */
+    this.lines = new SearchLines({ host, port });
     this.signedInUser = null;
     /** pid → the line input we last selected for it, and whose input it is. */
     this.inputSources = new Map();
@@ -136,7 +139,12 @@ export class HeosClient extends EventEmitter {
       }
       this.emit('connected', { host: this.host });
     });
-    this.connection.on('disconnect', () => this.emit('disconnected'));
+    this.connection.on('disconnect', () => {
+      // Whatever ended this connection probably ended the others too. Start afresh once it is back.
+      this.lines.close();
+      if (!this.connection.closing) this.lines = new SearchLines({ host, port });
+      this.emit('disconnected');
+    });
     this.connection.on('reconnecting', (info) => this.emit('reconnecting', info));
     this.connection.on('error', (err) => this.emit('warning', err));
     this.connection.on('event', (response) => this.#handleEvent(response));
@@ -156,7 +164,13 @@ export class HeosClient extends EventEmitter {
   }
 
   close() {
+    this.lines.close();
     return this.connection.close();
+  }
+
+  /** Send now on the main connection, or with `background` on a line of its own. */
+  #send(path, attrs, { background = false, signal } = {}) {
+    return background ? this.lines.run(path, attrs, { signal }) : this.connection.send(path, attrs);
   }
 
   #handleEvent(response) {
@@ -325,15 +339,17 @@ export class HeosClient extends EventEmitter {
    * @param {string} [params.cid] container id; omit for the source root
    * @param {number} [params.start]
    * @param {number} [params.count]
+   * @param {{background?: boolean, signal?: AbortSignal}} [options] `background` keeps it out of the way of playback
+   *   commands; only then can `signal` abandon it
    */
-  async browse({ sid, cid, start = 0, count = 100 }) {
-    const response = await this.connection.send('browse/browse', {
+  async browse({ sid, cid, start = 0, count = 100 }, options) {
+    const response = await this.#send('browse/browse', {
       sid,
       cid,
       range: cid === undefined && Number(sid) === SOURCE_IDS.AUX_INPUT
         ? undefined
         : `${start},${start + count - 1}`,
-    });
+    }, options);
     const items = (response.payload ?? []).map((item) => normaliseBrowseItem(item, Number(sid)));
     return {
       sid: Number(sid),
@@ -348,8 +364,8 @@ export class HeosClient extends EventEmitter {
   }
 
   /** Search criteria advertised by a service (`Artist`, `Album`, `Track`, …). */
-  async getSearchCriteria(sid) {
-    const response = await this.connection.send('browse/get_search_criteria', { sid });
+  async getSearchCriteria(sid, options) {
+    const response = await this.#send('browse/get_search_criteria', { sid }, options);
     return (response.payload ?? []).map((criteria) => ({
       name: criteria.name,
       scid: num(criteria.scid),
@@ -359,13 +375,14 @@ export class HeosClient extends EventEmitter {
     }));
   }
 
-  async search({ sid, query, scid, start = 0, count = 50 }) {
-    const response = await this.connection.send('browse/search', {
+  /** Always in the background: a service may take many seconds to answer. */
+  async search({ sid, query, scid, start = 0, count = 50 }, { signal } = {}) {
+    const response = await this.#send('browse/search', {
       sid,
       search: query,
       scid,
       range: `${start},${start + count - 1}`,
-    });
+    }, { background: true, signal });
     return {
       sid: Number(sid),
       query,
@@ -381,14 +398,14 @@ export class HeosClient extends EventEmitter {
   /**
    * Run a query against every criteria a service advertises and merge the
    * results. The CLI only searches one criteria per command, so this fans out
-   * (the connection serialises the commands). Each item lists the criteria
+   * over the search lines. Each item lists the criteria
    * names that returned it in `matchedBy`; a criteria that fails is reported in
    * `groups` rather than failing the whole search.
    */
-  async searchAll({ sid, query, start = 0, count = 25 }) {
-    const criteria = await this.getSearchCriteria(sid);
+  async searchAll({ sid, query, start = 0, count = 25 }, { signal } = {}) {
+    const criteria = await this.getSearchCriteria(sid, { background: true, signal });
     const settled = await Promise.allSettled(
-      criteria.map((entry) => this.search({ sid, query, scid: entry.scid, start, count })),
+      criteria.map((entry) => this.search({ sid, query, scid: entry.scid, start, count }, { signal })),
     );
 
     const byKey = new Map();

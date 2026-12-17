@@ -77,3 +77,13 @@ test('responseError carries the HEOS error id', () => {
   assert.equal(error.eid, 6);
   assert.match(error.message, /Invalid ID/);
 });
+
+test('a line break in a value cannot start a second command', () => {
+  for (const value of ['night\r\nheos://player/clear_queue?pid=1', 'night\nheos://x', 'night\rheos://x']) {
+    const command = buildCommand('browse/search', { sid: 1, search: value });
+    assert.doesNotMatch(command, /[\r\n]/);
+    const { path, attrs } = parseCommand(command);
+    assert.equal(path, 'browse/search');
+    assert.equal(attrs.search, value.replace(/[\r\n]+/, ' '));
+  }
+});

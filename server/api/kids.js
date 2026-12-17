@@ -53,6 +53,7 @@ export const KID_WALK_BROWSES = 50;
 export const KID_FIND_BROWSES = 100;
 const PAGE = 100;
 const NOT_AVAILABLE = 'Not available on this profile';
+const SEARCH_AGAIN = 'Search again to play this';
 
 /** A 403 the error middleware renders as `{ error, ...details }`. */
 const refusal = (message, details) => Object.assign(new Error(message), { statusCode: 403, details });
@@ -128,9 +129,12 @@ async function findSong(client, { sid, cid, mid }) {
 /**
  * The kid version of `POST /play`. Songs and containers are only played when
  * every song is allowed; throws `statusCode 403` errors otherwise.
+ *
+ * `known(sid, mid)` gives a song as its source described it, if the server has
+ * found it before. What the request says about a song is never believed.
  */
-export async function playForKid({ client, content, body, waitMs = KID_PLAY_WAIT_MS }) {
-  const { pid, sid, cid, mid, action = 'PLAY_NOW', name, artist, album, isStation, input } = body ?? {};
+export async function playForKid({ client, content, known = () => undefined, body, waitMs = KID_PLAY_WAIT_MS }) {
+  const { pid, sid, cid, mid, action = 'PLAY_NOW', name, artist, isStation, input } = body ?? {};
 
   if (input) {
     await client.playInput({ pid, input, sourcePid: cid || undefined });
@@ -147,12 +151,12 @@ export async function playForKid({ client, content, body, waitMs = KID_PLAY_WAIT
   }
 
   if (mid) {
-    // With a container we look the song up ourselves; without one (search hits) we only have what the client says.
-    const song = cid ? await findSong(client, { sid, cid, mid }) : { type: 'song', name, artist, album };
-    if (!song) throw refusal(NOT_AVAILABLE);
+    // Found by a search? Then there is no need to read its container, which may be a long list, or search results.
+    const song = known(sid, mid) ?? (cid ? await findSong(client, { sid, cid, mid }) : undefined);
+    if (!song) throw refusal(SEARCH_AGAIN);
     await checkWithin(content, [song], waitMs);
     if (!allowedNow(content, song)) throw refusal(NOT_AVAILABLE);
-    await client.addToQueue({ pid, sid, cid, mid, aid });
+    await client.addToQueue({ pid, sid, cid: cid ?? song.cid, mid, aid });
     return { ok: true, played: 'song' };
   }
 

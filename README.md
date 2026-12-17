@@ -29,6 +29,9 @@ npm run demo       # no hardware? run against the built-in HEOS simulator
   with lists, searches and scroll position as you left them. Every level has its own address, so a
   reload stays put and a bookmark works. With a menu or form open, Back closes that first. Switching
   profile clears the trail: Back never shows one listener what another was browsing.
+- **Search songs** finds a song in every source with one search; see
+  [Searching songs](#searching-songs). A search can be saved under a name, for each profile, and
+  opened again on any device.
 - Per-source search using the criteria the service itself advertises (Artist / Album / Track for a
   library, Station for TuneIn).
 - Every row has the "…" action sheet with the four HEOS add-criteria, plus **Add to / Remove from
@@ -39,6 +42,24 @@ npm run demo       # no hardware? run against the built-in HEOS simulator
 - Radio stations are streamed with `play_stream` rather than enqueued, and AUX/line inputs are
   browsable per player and playable on any room — both matching real HEOS behaviour.
 - Escape hatch: play an arbitrary stream URL.
+
+#### Searching songs
+
+A song is found when every word of the search is in its title, artist or album. Results arrive per
+source, so a slow or failing one does not hold up the others.
+
+| Source | How it is searched |
+| --- | --- |
+| Local media servers, and services that let other apps search for songs (such as Tidal) | The source searches its own catalogue |
+| Amazon Music and other services without a song search | The app reads **your library** in that service and searches that. Songs outside your library are not found: open the service's own app to add them |
+| Media servers without a song search, Playlists, History | The app reads all their songs and searches those |
+| HEOS Favorites, TuneIn and other radio services, AUX inputs | Not searched: they hold stations and inputs |
+
+Reading a large library takes minutes the first time, at roughly 4 seconds per 100 songs. Songs found
+so far are shown meanwhile. What was read is kept in memory for a day (Playlists and History for 5
+minutes), and **Read again** reads it anew. Reading stops at 20,000 songs.
+
+Searching has connections of its own to the speaker, so it does not delay volume or playback.
 
 **Rooms tab**
 
@@ -134,7 +155,7 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_MOCK` | `0` | Force the simulator |
 | `HEOS_MOCK_FALLBACK` | `1` | Use the simulator when discovery finds nothing |
 | `HEOS_DISCOVERY_TIMEOUT` | `5000` | How long to listen for SSDP replies, in ms |
-| `HEOS_DATA_DIR` | `./data` | Where profiles, kid approvals and checked verdicts are kept |
+| `HEOS_DATA_DIR` | `./data` | Where profiles, saved searches, kid approvals and checked verdicts are kept |
 | `HEOS_CONTENT_CHECK` | `auto` | How explicit music is detected: `auto`, `online`, `mock`, or `none` (sends nothing; kids then see only approved songs and songs labelled `[Clean]` or similar) |
 | `HEOS_USERNAME` / `HEOS_PASSWORD` | — | HEOS account, signed in on connect to unlock services |
 | `HEOS_PUBLIC_URL` | derived | Origin the *speakers* fetch announcement audio from, e.g. `http://192.168.1.20:3000` |
@@ -147,7 +168,7 @@ empty screen. Set `HEOS_MOCK_FALLBACK=0` to get a "not connected" screen instead
 | `HEOS_ANNOUNCE_DEBUG` | `0` | Log a timeline of each announcement; see [Announcements](#announcements) |
 
 Credentials are only ever sent to the speaker over the local `sign_in` command; nothing is stored on
-disk. (Profiles, kid approvals and content verdicts are kept in `HEOS_DATA_DIR`.) `HEOS_DATA_DIR`
+disk. (Profiles, saved searches, kid approvals and content verdicts are kept in `HEOS_DATA_DIR`.) `HEOS_DATA_DIR`
 must be writable and must survive upgrades: for a service install, point it at somewhere like
 `/var/lib/heos-web-app`, not at the release folder that an upgrade replaces.
 
@@ -268,6 +289,7 @@ server/
     protocol.js     heos:// command building, response/message parsing, error ids
     connection.js   one TCP socket, serialised command queue, heartbeat, reconnect
     client.js       high level API; normalises "yes"/"true"/strings into real types
+    search-lines.js the extra connections that searches and library reading use
     discovery.js    SSDP M-SEARCH + UPnP friendly-name lookup
     manager.js      picks configured host → discovery → simulator, owns the client
     mock/           the device simulator and its fake catalogue
@@ -277,11 +299,15 @@ server/
     voices.js       reads the list of voices each engine prints
     clips.js        short-lived hosting of the audio speakers fetch
     wav.js          WAV header parsing, and recognising audio by its content
+  library/          reads the songs of a source, and searches songs in every source
+  searches/         saved searches, per profile
   api/              REST surface, announcement endpoints, generated SVG artwork
   ws/hub.js         broadcasts HEOS events, enriched with fresh player state
 public/             zero-build ES modules: dom helpers, store, four views
   js/router.js      addresses and browser history; the only code that touches window.history
   js/levels.js      what is kept of a Music level so Back and reload can show it again
+  js/match.js       decides whether a song matches a search; shared with the server
+  js/song-search.js one search over every source: paging, progress and retries
 test/               unit tests + end-to-end tests over real TCP + browser tests
 ```
 
@@ -289,7 +315,9 @@ Two details worth knowing if you extend it:
 
 - **HEOS processes one command per connection at a time.** `connection.js` therefore queues commands
   and correlates each response by command path, swallowing the `command under process`
-  acknowledgement that long browses send first.
+  acknowledgement that long browses send first. Anything slow that nobody is waiting on must not
+  share the connection that volume and playback use: `client.js` sends searches and library reading
+  over the connections in `search-lines.js`.
 - **The wire format is inconsistent.** Containers use `"yes"`/`"no"`, source availability uses
   `"true"`/`"false"`, ids are strings, and the `message` field is a percent-encoded query string.
   All of that is normalised in `client.js` so no other layer has to care.
@@ -302,6 +330,8 @@ The browser client is a normal consumer of the HTTP API, so anything the UI can 
 curl localhost:3000/api/sources
 curl 'localhost:3000/api/browse?sid=1024&cid=albums'
 curl 'localhost:3000/api/search?sid=1024&q=night&scid=3'
+curl localhost:3000/api/search/sources                       # what can be searched for songs, and how
+curl 'localhost:3000/api/search/songs?sid=1024&q=night'      # songs only; also works without a song search
 curl -X POST localhost:3000/api/play \
      -H 'content-type: application/json' \
      -d '{"pid":100001,"sid":1024,"cid":"album:1.1","action":"REPLACE_AND_PLAY"}'
@@ -328,6 +358,18 @@ active):
 | `GET /api/kid-approvals` | List songs, albums and stations marked OK for kids |
 | `POST /api/kid-approvals` | Mark one OK: `{"item": {...}}` |
 | `DELETE /api/kid-approvals/:key` | Take the mark off |
+
+Song search and saved searches. A saved search belongs to the profile in the `X-Heos-Profile` header,
+or to "no profile" without one:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/search/songs?sid=&q=&start=&limit=` | Search one source. Continue from `next` while `more` is true. While `reading` is set, ask again later for more |
+| `POST /api/search/library/refresh` | Read a source's songs again: `{"sid": 13}` |
+| `GET /api/searches` | List saved searches |
+| `POST /api/searches` | Save one: `{"name": "...", "query": "...", "sources": null}`. `null` means every source |
+| `PATCH /api/searches/:id` | Rename: `{"name": "..."}` |
+| `DELETE /api/searches/:id` | Delete one |
 
 `action` is one of `PLAY_NOW`, `PLAY_NEXT`, `ADD_TO_END`, `REPLACE_AND_PLAY`. Failures come back as
 `{"error": "...", "eid": 6}`, carrying the device's own error id and wording.
@@ -359,6 +401,9 @@ The main files:
   refuses the same values the forms do.
 - `router.test.js` — addresses, history entries (including Back while a sheet is open), and what is
   saved about a Music level, against a stand-in for the browser window.
+- `search.test.js` — matching, the connections for searches, reading libraries, and searching every
+  source, on the server and in the browser's search logic.
+- `searches.test.js` — saved searches: what is valid, who can reach them, damaged files, and their API.
 - `browser.test.js` — drives the real UI in Chromium against the real server: the browse hierarchy,
   the action sheet, the mini player, live progress from device events, search, volume interaction,
   announcing typed text, a microphone recording and an uploaded file, every form staying

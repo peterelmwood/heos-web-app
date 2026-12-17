@@ -1,11 +1,14 @@
-/** The shared stores: profiles, and the content service that rules on explicit music. */
+/** The shared stores: profiles, the content service that rules on explicit music, the song search and saved searches. */
 
 import path from 'node:path';
 
 import { config } from '../config.js';
 import { manager } from '../heos/manager.js';
+import { SOURCE_IDS } from '../heos/protocol.js';
+import { SongSearch } from '../library/search.js';
 import { JsonFile } from '../store/json-file.js';
 import { Profiles } from '../profiles/profiles.js';
+import { Searches } from '../searches/searches.js';
 import { createApple, createDeezer } from './catalogues.js';
 import { createAutoChecker, createMockChecker, createNoneChecker, createOnlineChecker } from './checkers.js';
 import { RateLimiter } from './limiter.js';
@@ -37,6 +40,8 @@ function createChecker(mode) {
 
 export const profiles = new Profiles(file('profiles.json', () => ({ profiles: [] })));
 
+export const searches = new Searches(file('saved-searches.json', () => ({ searches: [] })));
+
 export const content = new ContentService({
   checker: createChecker(config.contentCheck),
   cacheFile: file('content-cache.json', () => ({ verdicts: {} })),
@@ -51,7 +56,22 @@ export const headStart = new HeadStart({
 });
 profiles.on('change', () => headStart.kidsChanged());
 
+export const songSearch = new SongSearch({ getClient: () => manager.require() });
+
+// What was read belongs to one account on one system. Reconnecting to the same system keeps the client, and the lists.
+let searched = null;
+manager.on('status', () => {
+  if (!manager.client || manager.client === searched) return;
+  searched = manager.client;
+  songSearch.forget();
+});
+manager.on('heos-event', ({ type }) => {
+  if (type === 'user_changed') songSearch.forget();
+  // Sent when a playlist is saved, renamed or deleted, also from the HEOS app.
+  if (type === 'sources_changed') songSearch.forget(SOURCE_IDS.PLAYLISTS);
+});
+
 /** Read every data file. Never rejects for a bad file: stores fall back to defaults. */
 export async function loadStores() {
-  await Promise.all([profiles.load(), content.load()]);
+  await Promise.all([profiles.load(), searches.load(), content.load()]);
 }

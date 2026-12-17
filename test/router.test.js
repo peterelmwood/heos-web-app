@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { createLevelCache, newLevelId, restoreLevel, saveLevel } from '../public/js/levels.js';
+import { createLevelCache, newLevelId, restoreLevel, saveLevel, searchLevel } from '../public/js/levels.js';
 import { createRouter, formatRoute, parseRoute } from '../public/js/router.js';
 
 describe('addresses', () => {
@@ -14,6 +14,8 @@ describe('addresses', () => {
       ['/music/1024', { tab: 'music', sid: 1024 }],
       ['/music/-400641054', { tab: 'music', sid: -400641054 }],
       ['/music/1024?cid=albums', { tab: 'music', sid: 1024, cid: 'albums' }],
+      ['/music/search', { tab: 'music', search: true }],
+      ['/music/search?saved=0b7c', { tab: 'music', search: true, saved: '0b7c' }],
       ['/now', { tab: 'now' }],
       ['/announce', { tab: 'announce' }],
     ];
@@ -38,10 +40,11 @@ describe('addresses', () => {
     assert.deepEqual(parseRoute('/music/1024?cid='), { tab: 'music', sid: 1024 });
     assert.deepEqual(parseRoute('/music/1024?utm=1&cid=x#top'), { tab: 'music', sid: 1024, cid: 'x' });
     assert.deepEqual(parseRoute('/music?cid=x'), { tab: 'music' });
+    assert.deepEqual(parseRoute('/music/search/?saved='), { tab: 'music', search: true });
   });
 
   test('anything else is unknown', () => {
-    for (const address of ['/nonsense', '/index.html', '/Rooms', '/rooms/1', '/music/abc', '/music/1.5', '/music/1/2', '/music/--1', '//', '//rooms', `/music/${'9'.repeat(30)}`]) {
+    for (const address of ['/nonsense', '/index.html', '/Rooms', '/rooms/1', '/music/abc', '/music/1.5', '/music/1/2', '/music/--1', '/music/search/x', '/music/Search', '//', '//rooms', `/music/${'9'.repeat(30)}`]) {
       assert.equal(parseRoute(address), null, address);
     }
   });
@@ -348,6 +351,33 @@ describe('saved Music levels', () => {
     assert.equal(restoreLevel({ id: 'b', sid: 1024, cid: 'x', title: 'X' }).searchable, false);
     assert.equal(restoreLevel({ id: 'c', sid: 9, title: 'Server', container: album }).searchable, false);
     assert.deepEqual(saveLevel(source), { id: 'a', sid: 1024, title: 'Local Music' });
+  });
+
+  test('a media server can be searched although it is listed like a folder; an input device cannot', () => {
+    const inside = (type) => restoreLevel({ id: 'a', sid: -5, title: 'X', container: { name: 'X', type, sid: -5, container: true } });
+    assert.equal(inside('heos_server').searchable, true);
+    assert.equal(inside('dlna_server').searchable, true);
+    assert.equal(inside('heos_service').searchable, false);
+    assert.equal(restoreLevel({ id: 'a', sid: -5, cid: 'x', title: 'X', container: { type: 'heos_server' } }).searchable, false);
+  });
+
+  test("a search level is saved without its query, its results or a saved search's name", () => {
+    const level = { ...searchLevel('0b7c'), title: 'Songs for Anna', screen: { query: 'night' }, loaded: true, scrollTop: 40 };
+    const saved = saveLevel(level);
+    assert.deepEqual(saved, { id: level.id, kind: 'search', savedId: '0b7c', title: 'Search songs' });
+    assert.deepEqual(restoreLevel(saved), { ...saved, loading: false, loaded: false, scrollTop: 0 });
+    const plain = searchLevel();
+    assert.deepEqual(saveLevel(plain), { id: plain.id, kind: 'search', title: 'Search songs' });
+  });
+
+  test('a level that is forgotten is reported, so that its search can stop', () => {
+    const forgotten = [];
+    const cache = createLevelCache(1, ({ id }) => forgotten.push(id));
+    for (const id of ['a', 'b', 'c']) cache.touch({ id });
+    cache.trim(new Set(['b']));
+    assert.deepEqual(forgotten, ['a', 'c']);
+    cache.clear();
+    assert.deepEqual(forgotten, ['a', 'c', 'b']);
   });
 
   test('the cache drops the least recently shown levels, but never the ones in use', () => {

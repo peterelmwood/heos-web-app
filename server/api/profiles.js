@@ -2,7 +2,7 @@
 
 import { Router } from 'express';
 
-import { content, profiles } from '../content/index.js';
+import { content, profiles, searches } from '../content/index.js';
 
 /** The profile named by `X-Heos-Profile`, looked up server-side; unknown or missing is `null` (an adult). */
 export function profileOf(req) {
@@ -46,6 +46,8 @@ export function createProfilesRouter() {
   }));
 
   router.delete('/profiles/:id', notForKids, guarded(async (req, res) => {
+    // In this order, so that if the second step fails, deleting the profile again finishes the job.
+    await searches.removeOwner(req.params.id);
     await profiles.remove(req.params.id);
     res.json({ ok: true });
   }));

@@ -7,7 +7,7 @@ import { transport } from './actions.js';
 import { dismissSheet } from './components/sheet.js';
 import { attempt } from './components/toast.js';
 import { connectEvents } from './events.js';
-import { saveLevel } from './levels.js';
+import { SEARCH_TITLE, saveLevel } from './levels.js';
 import { createRouter } from './router.js';
 import { openDevicePicker, promptForHost } from './system.js';
 import { AnnounceView } from './views/announce.js';
@@ -109,7 +109,7 @@ class App {
       this.router.replace(route, { viewer: now, path });
     }
     setTab(route.tab, { record: false });
-    if (route.tab === 'music' && route.sid !== undefined && !path.length) void this.views.music.showAddress(route);
+    if (route.tab === 'music' && (route.sid !== undefined || route.search) && !path.length) void this.views.music.showAddress(route);
     else if (route.tab === 'music') void this.views.music.showPath(path);
     else void this.views[route.tab].activate();
     this.arrived();
@@ -127,9 +127,10 @@ class App {
     const viewer = viewerKey();
     if (state.tab !== 'music') return [{ tab: state.tab }, { viewer, path: [] }];
     const [, ...levels] = stack;
-    const { kind, sid, cid } = levels.at(-1) ?? {};
+    const { kind, sid, cid, savedId } = levels.at(-1) ?? {};
+    const route = kind === 'search' ? { tab: 'music', search: true, saved: savedId } : { tab: 'music', sid, cid };
     // An address that is still being looked up has no levels worth saving yet.
-    return [{ tab: 'music', sid, cid }, { viewer, path: kind === 'address' ? [] : levels.map(saveLevel) }];
+    return [route, { viewer, path: kind === 'address' ? [] : levels.map(saveLevel) }];
   }
 
   /** The Music header's Back arrow: one level up, wherever the user came from. */
@@ -144,8 +145,10 @@ class App {
 
   /** A screen was just displayed. */
   arrived() {
-    const source = state.tab === 'music' ? this.views.music.stack[1]?.title : null;
-    document.title = `${source ?? TABS.find(({ id }) => id === state.tab).label} · HEOS`;
+    const level = state.tab === 'music' ? this.views.music.stack[1] : null;
+    // Titles end up in the browser's history, which is no place for the name of a saved search.
+    const title = level?.kind === 'search' ? SEARCH_TITLE : level?.title;
+    document.title = `${title ?? TABS.find(({ id }) => id === state.tab).label} · HEOS`;
     this.keepFocusVisible();
   }
 

@@ -7,6 +7,9 @@
  */
 
 export const MAX_PROFILE_NAME = 40;
+/** For what is searched for, which HEOS limits, and for the name of a saved search. */
+export const MAX_SEARCH_TEXT = 128;
+export const MAX_SEARCH_SOURCES = 50;
 
 const trimmed = (value) => (typeof value === 'string' ? value.trim() : '');
 
@@ -73,4 +76,31 @@ export function checkVoice(value, voices) {
   if (typeof value !== 'string') return reason;
   const id = trimmed(value);
   return !id || voices.some((voice) => voice.id === id) ? null : reason;
+}
+
+/** What a query and a saved search's name have in common. Characters are counted as people see them, so an emoji is one. */
+function checkSearchText(value, blank, subject) {
+  const text = trimmed(value);
+  if (!text) return blank;
+  if ([...text].length > MAX_SEARCH_TEXT) return `${subject} can be at most ${MAX_SEARCH_TEXT} characters`;
+  return /\p{Cc}/u.test(text) ? `${subject} cannot contain line breaks or other control characters` : null;
+}
+
+export const checkSearchQuery = (value) => checkSearchText(value, 'Enter something to search for', 'A search');
+
+/** @param {{name: string}[]} others the saved searches the name must not clash with, ignoring letter case */
+export function checkSearchName(value, others = []) {
+  const reason = checkSearchText(value, 'Enter a name', 'A name');
+  if (reason) return reason;
+  const lower = trimmed(value).toLowerCase();
+  return others.some((other) => other.name.toLowerCase() === lower) ? 'A saved search with that name already exists' : null;
+}
+
+/** The sources a saved search covers: `null` for every source, or a list of `{sid, name}`. */
+export function checkSearchSources(value) {
+  if (value === null) return null;
+  if (!Array.isArray(value) || !value.length) return 'Choose at least one source';
+  if (value.length > MAX_SEARCH_SOURCES) return `Choose at most ${MAX_SEARCH_SOURCES} sources`;
+  if (!value.every((source) => Number.isSafeInteger(source?.sid) && trimmed(source.name))) return 'Each source needs an id and a name';
+  return new Set(value.map(({ sid }) => sid)).size === value.length ? null : 'A source can only be chosen once';
 }
