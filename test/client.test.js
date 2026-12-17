@@ -1,6 +1,6 @@
 /** End-to-end tests: real client, real TCP, against the device simulator. */
 
-import test, { after, before } from 'node:test';
+import test, { after, before, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 
@@ -277,4 +277,116 @@ test('change events reach the client', async () => {
 
 test('failures surface the HEOS error id', async () => {
   await assert.rejects(() => client.browse({ sid: 9999 }), (err) => err.eid === 6);
+});
+
+describe('a receiver that takes 20 seconds to report its queue', () => {
+  // What a stopped Denon AVR-S970H does; see `queueDelayMs` in the simulator.
+  const QUEUE_DELAY = 20_000;
+
+  /** Let real socket traffic through while the clock is mocked. */
+  const settle = async () => {
+    for (let i = 0; i < 50; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  /** A client connected to such a receiver, with two tracks queued and the clock under our control. */
+  async function slowQueue(t) {
+    const slow = new MockHeosDevice({ port: 0, queueDelayMs: QUEUE_DELAY });
+    const { host, port } = await slow.start();
+    const slowClient = new HeosClient({ host, port });
+    const connected = once(slowClient, 'connected');
+    await slowClient.connect();
+    await connected;
+    const room = (await slowClient.getPlayers())[0].pid;
+    const songs = await slowClient.browse({ sid: SOURCE_IDS.LOCAL_MUSIC, cid: 'songs', count: 2 });
+    for (const song of songs.items) {
+      await slowClient.addToQueue({ pid: room, sid: SOURCE_IDS.LOCAL_MUSIC, mid: song.mid, aid: ADD_CRITERIA.ADD_TO_END });
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.after(async () => {
+      t.mock.timers.reset();
+      await slowClient.close();
+      await slow.stop();
+    });
+    const pass = async (ms) => {
+      t.mock.timers.tick(ms);
+      await settle();
+    };
+    return { slow, client: slowClient, pid: room, pass };
+  }
+
+  /** Follow a promise without leaving its rejection unhandled. */
+  const watch = (promise) => {
+    const seen = { state: 'pending' };
+    promise.then(
+      (value) => Object.assign(seen, { state: 'resolved', value }),
+      (error) => Object.assign(seen, { state: 'rejected', error }),
+    );
+    return seen;
+  };
+
+  test('the queue still arrives', async (t) => {
+    const h = await slowQueue(t);
+    const queue = watch(h.client.getQueue(h.pid, { count: 300 }));
+    await settle();
+    await h.pass(QUEUE_DELAY - 1);
+    assert.equal(queue.state, 'pending', queue.error?.message);
+    await h.pass(1);
+    assert.equal(queue.state, 'resolved', queue.error?.message);
+    assert.equal(queue.value.items.length, 2);
+    assert.equal(queue.value.total, 2);
+  });
+
+  test('browsing does not wait for it', async (t) => {
+    const h = await slowQueue(t);
+    const queue = watch(h.client.getQueue(h.pid, { count: 300 }));
+    const browse = watch(h.client.browse({ sid: SOURCE_IDS.PLAYLISTS }));
+    await settle();
+    assert.equal(browse.state, 'resolved', 'the playlists arrive while the queue is still pending');
+    assert.ok(browse.value.items.length > 0);
+    assert.equal(queue.state, 'pending');
+    await h.pass(QUEUE_DELAY);
+    assert.equal(queue.state, 'resolved', 'and the queue still arrives afterwards');
+  });
+
+  test('a second request does not cancel the first', async (t) => {
+    const h = await slowQueue(t);
+    const first = watch(h.client.getQueue(h.pid, { count: 300 }));
+    const second = watch(h.client.getQueue(h.pid, { count: 1 }));
+    await settle();
+    await h.pass(QUEUE_DELAY);
+    assert.equal(first.state, 'resolved', first.error?.message);
+    assert.equal(first.value.items.length, 2);
+    assert.equal(second.state, 'pending');
+    await h.pass(QUEUE_DELAY);
+    assert.equal(second.state, 'resolved', second.error?.message);
+    assert.equal(second.value.items.length, 1);
+  });
+
+  test('a burst of identical requests costs one more wait, and sees the changes made before it', async (t) => {
+    const h = await slowQueue(t);
+    const first = watch(h.client.getQueue(h.pid, { count: 300 }));
+    await settle();
+    const early = watch(h.client.getQueue(h.pid, { count: 300 }));
+    const removed = watch(h.client.removeFromQueue(h.pid, [1]));
+    await settle();
+    assert.equal(removed.state, 'resolved', 'changing the queue does not wait either');
+    const late = watch(h.client.getQueue(h.pid, { count: 300 }));
+    await h.pass(QUEUE_DELAY);
+    assert.equal(first.state, 'resolved', first.error?.message);
+    await h.pass(QUEUE_DELAY);
+    assert.equal(early.state, 'resolved', early.error?.message);
+    assert.equal(late.state, 'resolved', late.error?.message);
+    assert.equal(late.value.items.length, 1);
+  });
+
+  test('losing the connection fails it rather than leaving it hanging', async (t) => {
+    const h = await slowQueue(t);
+    const queue = watch(h.client.getQueue(h.pid));
+    await settle();
+    for (const socket of h.slow.sockets) socket.destroy();
+    await once(h.client, 'disconnected');
+    await settle();
+    assert.equal(queue.state, 'rejected');
+    assert.match(queue.error.message, /closed/);
+  });
 });

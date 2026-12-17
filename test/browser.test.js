@@ -2065,3 +2065,72 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
     await assertAt(page, '/music', { level: 'Music' });
   });
 });
+
+describe('a receiver that is slow to report its queue', () => {
+  /** Open the app with the queue request for each room held until the test answers it. */
+  async function openWithHeldQueue() {
+    const page = await browser.newPage({ viewport: { width: 430, height: 900 } });
+    const held = [];
+    await page.route(/\/api\/players\/[^/]+\/queue\?/, (route) => held.push(route));
+    await page.goto(BASE);
+    await page.locator('.tabbar').waitFor();
+    await page.locator('.tab[data-tab="now"]').click();
+    await page.getByRole('button', { name: 'Show queue' }).click();
+    await until(() => held.length > 0, { message: 'the queue request' });
+    return { page, held };
+  }
+  const answer = (route, song) =>
+    route.fulfill({ json: { items: [{ qid: 1, song, artist: 'A', album: 'B' }], start: 0, returned: 1, total: 1 } });
+
+  test('the view says it is loading, not that the queue is empty', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, held } = await openWithHeldQueue();
+    try {
+      const screen = page.locator('#screen-now');
+      await screen.getByText('Loading the queue…').waitFor();
+      assert.equal(await screen.getByText('Queue is empty').count(), 0);
+      for (const route of held) await answer(route, 'Slow Song');
+      await screen.getByText('Slow Song').waitFor();
+      assert.equal(await screen.getByText('Loading the queue…').count(), 0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a queue that cannot be loaded says so, and can be tried again', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, held } = await openWithHeldQueue();
+    try {
+      const screen = page.locator('#screen-now');
+      for (const route of held.splice(0)) await route.fulfill({ status: 500, json: { error: 'Timed out' } });
+      await screen.getByText('Could not load the queue').waitFor();
+      await screen.getByRole('button', { name: 'Try again' }).click();
+      await screen.getByText('Loading the queue…').waitFor();
+      await until(() => held.length > 0, { message: 'the second request' });
+      for (const route of held) await answer(route, 'Second Try');
+      await screen.getByText('Second Try').waitFor();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a late answer for one room does not show up in another', async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const { page, held } = await openWithHeldQueue();
+    try {
+      const screen = page.locator('#screen-now');
+      const before = held.splice(0);
+      await page.getByRole('button', { name: 'Change room' }).click();
+      await page.locator('.sheet').getByRole('button', { name: /Kitchen/ }).click();
+      await until(() => held.length > 0, { message: 'the request for the other room' });
+      for (const route of held) await answer(route, 'Kitchen Song');
+      await screen.getByText('Kitchen Song').waitFor();
+      for (const route of before) await answer(route, 'Living Room Song');
+      await page.waitForTimeout(300);
+      assert.equal(await screen.getByText('Living Room Song').count(), 0);
+      assert.equal(await screen.getByText('Kitchen Song').count(), 1);
+    } finally {
+      await page.close();
+    }
+  });
+});

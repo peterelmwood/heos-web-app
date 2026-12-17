@@ -159,6 +159,12 @@ export class MockHeosDevice extends EventEmitter {
    *   the stream in its queue and carries on to the entry after it. `error`:
    *   that entry cannot be played, so a playback error is reported before the
    *   stop. `next`: that entry can be played, so it starts, with no stop at all.
+   * @param {number} [options.queueDelayMs] how long `player/get_queue` takes to
+   *   answer. 0 (the default) answers at once. A stopped Denon AVR-S970H
+   *   acknowledges the command straight away ("command under process") and
+   *   sends the queue 20 seconds later, whatever range was asked for. It
+   *   answers other commands in the meantime, but a second `get_queue` on the
+   *   same connection cancels the first, which is then never answered.
    */
   constructor({
     host = '127.0.0.1',
@@ -168,6 +174,7 @@ export class MockHeosDevice extends EventEmitter {
     bufferMs = 0,
     urlStreamStyle = 'station',
     whenClipEnds = 'stop',
+    queueDelayMs = 0,
   } = {}) {
     super();
     this.host = host;
@@ -177,6 +184,7 @@ export class MockHeosDevice extends EventEmitter {
     this.bufferMs = bufferMs;
     this.urlStreamStyle = urlStreamStyle;
     this.whenClipEnds = whenClipEnds;
+    this.queueDelayMs = queueDelayMs;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -245,7 +253,10 @@ export class MockHeosDevice extends EventEmitter {
       }
     });
     socket.on('error', () => this.sockets.delete(socket));
-    socket.on('close', () => this.sockets.delete(socket));
+    socket.on('close', () => {
+      clearTimeout(socket.slowQueueTimer);
+      this.sockets.delete(socket);
+    });
   }
 
   #dispatch(socket, line) {
@@ -258,6 +269,16 @@ export class MockHeosDevice extends EventEmitter {
       return;
     }
 
+    if (path === 'player/get_queue' && this.queueDelayMs > 0) {
+      this.#write(socket, { command: path, result: 'success', message: 'command under process' });
+      clearTimeout(socket.slowQueueTimer);
+      socket.slowQueueTimer = setTimeout(() => this.#answer(socket, path, attrs), this.queueDelayMs);
+      return;
+    }
+    this.#answer(socket, path, attrs);
+  }
+
+  #answer(socket, path, attrs) {
     try {
       const result = this.#execute(path, attrs, socket) ?? {};
       this.#write(socket, {

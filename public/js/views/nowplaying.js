@@ -69,15 +69,15 @@ export class NowPlayingView {
     store.on('profile', () => recheck.cancel());
   }
 
-  async activate() {
-    await this.refreshQueueIfNeeded();
+  activate() {
+    void this.refreshQueueIfNeeded();
     this.render();
   }
 
   async refreshQueueIfNeeded() {
     const player = targetPlayer();
     if (!player) return;
-    if (state.queue.pid !== player.pid) await refreshQueue(player.pid).catch(() => {});
+    if (state.queue.pid !== player.pid || state.queue.failed) await refreshQueue(player.pid).catch(() => {});
   }
 
   render() {
@@ -264,13 +264,13 @@ export class NowPlayingView {
   }
 
   renderQueue(player) {
-    const { items } = state.queue;
+    const { items, loading, failed } = state.queue;
     const currentQid = player.nowPlaying?.qid;
 
     const header = h(
       'div',
       { style: { width: '100%', display: 'flex', gap: '8px', justifyContent: 'space-between', alignItems: 'center' } },
-      h('div.section-title', { style: { padding: '4px 0' } }, `${items.length} tracks`),
+      h('div.section-title', { style: { padding: '4px 0' } }, loading || failed ? '' : `${items.length} tracks`),
       h(
         'div',
         { style: { display: 'flex', gap: '8px' } },
@@ -305,6 +305,34 @@ export class NowPlayingView {
         ),
       ),
     );
+
+    if (loading) {
+      return [
+        header,
+        h(
+          'div.empty',
+          { role: 'status' },
+          h('div.loading', null, h('div.spinner')),
+          h('div.empty__title', null, 'Loading the queue…'),
+          'Some receivers take about 20 seconds.',
+        ),
+      ];
+    }
+    if (failed) {
+      return [
+        header,
+        h(
+          'div.empty',
+          null,
+          h('div.empty__title', null, 'Could not load the queue'),
+          h(
+            'button.btn.btn--ghost',
+            { type: 'button', onclick: () => void refreshQueue(player.pid).catch(() => {}) },
+            'Try again',
+          ),
+        ),
+      ];
+    }
 
     const { hidden = 0, checking = 0 } = state.queue;
     const note = listNote(hidden, checking);
