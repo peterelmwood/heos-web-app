@@ -2109,7 +2109,11 @@ describe('searching songs in every source', { skip: process.env.HEOS_SKIP_BROWSE
     await page.getByRole('button', { name: 'Search songs' }).click();
     await assertAt(page, '/music/search', { level: 'Search songs' });
     assert.equal(await page.title(), 'Search songs · HEOS');
-    await page.getByText('TuneIn (radio stations only)').waitFor();
+    const excluded = page.getByText('TuneIn: radio stations only');
+    await page.getByText("3 sources can't be searched").waitFor();
+    assert.equal(await excluded.isVisible(), false, 'the reasons stay out of the way');
+    await page.getByText("3 sources can't be searched").click();
+    await excluded.waitFor();
     for (const name of ['Local Music', 'Playlists', 'History', 'Amazon Music', 'Tidal']) {
       assert.ok(await page.getByRole('checkbox', { name, exact: true }).isChecked(), name);
     }

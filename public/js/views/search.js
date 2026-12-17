@@ -75,17 +75,24 @@ export class SearchScreen {
     });
     this.submitButton = h('button.btn.btn--primary', { type: 'submit' }, 'Search');
 
-    this.choices = h('div.songsearch__choices');
+    this.choices = h('div.songsearch__chips');
     this.sourceError = h('p.songsearch__error', { 'aria-live': 'polite', hidden: true });
-    this.excluded = h('p.songsearch__note', { hidden: true });
+    // Worth knowing once, not on every visit: folded away until asked for.
+    this.excludedCount = h('summary');
+    this.excludedReasons = h('ul');
+    this.excluded = h('details.songsearch__excluded', { hidden: true }, this.excludedCount, this.excludedReasons);
     this.form = h(
       'form.songsearch',
       { role: 'search', novalidate: true },
       h('div.searchbar', null, h('div.searchbar__input', null, icon('search'), this.input), this.submitButton),
       this.queryError,
-      h('fieldset.songsearch__sources', null, h('legend', null, 'Search in'), this.choices),
+      h(
+        'fieldset.songsearch__sources',
+        null,
+        h('legend', null, 'Search in'),
+        h('div.songsearch__choices', null, this.choices, this.excluded),
+      ),
       this.sourceError,
-      this.excluded,
     );
 
     this.status = h('p.songsearch__status', { role: 'status' });
@@ -181,13 +188,10 @@ export class SearchScreen {
     );
     if (focused !== null) this.choices.querySelector(`input[value="${focused}"]`)?.focus();
 
-    const byReason = new Map();
-    for (const { name, mode, reason } of this.sources) {
-      if (mode === 'none') byReason.set(reason, [...(byReason.get(reason) ?? []), name]);
-    }
-    const reasons = [...byReason].map(([reason, names]) => `${names.join(', ')} (${reason})`);
-    this.excluded.textContent = `Cannot be searched: ${reasons.join(' · ')}`;
-    this.excluded.hidden = !reasons.length;
+    const excluded = this.sources.filter(({ mode }) => mode === 'none');
+    this.excludedCount.textContent = `${count(excluded.length, 'source')} can't be searched`;
+    fill(this.excludedReasons, excluded.map(({ name, reason }) => h('li', null, `${name}: ${reason}`)));
+    this.excluded.hidden = !excluded.length;
   }
 
   // ----------------------------------------------------------------- form

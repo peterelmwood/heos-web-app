@@ -622,6 +622,11 @@ mark.match {
   gap: 8px;
 }
 
+/* The boxes and the folded note beside them wrap as one row. */
+.songsearch__chips {
+  display: contents;
+}
+
 .songsearch__choice {
   display: flex;
   align-items: center;
@@ -661,6 +666,26 @@ mark.match {
 
 p.songsearch__note {
   padding: 12px 16px 0;
+}
+
+.songsearch__excluded {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.songsearch__excluded[open] {
+  flex-basis: 100%;
+}
+
+.songsearch__excluded summary {
+  width: fit-content;
+  padding: 11px 4px;
+  cursor: pointer;
+}
+
+.songsearch__excluded ul {
+  margin: 0;
+  padding: 0 4px 8px 22px;
 }
 
 .songsearch__summary {
