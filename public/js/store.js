@@ -43,6 +43,7 @@ export const state = {
   sources: [],
   /** Player that browse actions send music to. */
   targetPid: Number(localStorage.getItem(TARGET_KEY)) || null,
+  /** `loading` and `failed` describe a queue we have nothing to show for yet. */
   queue: { pid: null, items: [], total: 0 },
   /** pid → {position, duration} from `player_now_playing_progress`. */
   progress: new Map(),
@@ -224,20 +225,38 @@ export async function refreshSources(refresh = false) {
   return sources;
 }
 
+function setQueue(queue) {
+  state.queue = queue;
+  store.emit('queue', queue);
+  return queue;
+}
+
+/**
+ * Fetch a room's queue. Some receivers take 20 seconds to report it, so the
+ * user may well have moved to another room, or be looking at this one, meanwhile.
+ */
 export async function refreshQueue(pid = state.targetPid) {
   if (!pid) return state.queue;
+  const wanted = Number(pid);
   const epoch = state.profileEpoch;
-  const queue = await api.queue(pid, { count: 300 });
-  if (epoch !== state.profileEpoch) return state.queue;
-  state.queue = {
-    pid: Number(pid),
+  const superseded = () => epoch !== state.profileEpoch || state.queue.pid !== wanted;
+  if (state.queue.pid !== wanted || state.queue.failed) setQueue({ pid: wanted, items: [], total: 0, loading: true });
+  let queue;
+  try {
+    queue = await api.queue(pid, { count: 300 });
+  } catch (err) {
+    // A queue already on show stays there.
+    if (!superseded() && state.queue.loading) setQueue({ pid: wanted, items: [], total: 0, failed: true });
+    throw err;
+  }
+  if (superseded()) return state.queue;
+  return setQueue({
+    pid: wanted,
     items: queue.items,
     total: queue.total ?? queue.items.length,
     hidden: queue.hidden ?? 0,
     checking: queue.checking ?? 0,
-  };
-  store.emit('queue', state.queue);
-  return state.queue;
+  });
 }
 
 /** Merge a freshly fetched player state (from a WebSocket event) into the list. */
