@@ -315,9 +315,12 @@ Two details worth knowing if you extend it:
 
 - **HEOS processes one command per connection at a time.** `connection.js` therefore queues commands
   and correlates each response by command path, swallowing the `command under process`
-  acknowledgement that long browses send first. Anything slow that nobody is waiting on must not
-  share the connection that volume and playback use: `client.js` sends searches and library reading
-  over the connections in `search-lines.js`.
+  acknowledgement that long browses send first. `player/get_queue` is the exception: a stopped Denon
+  AVR-S970H takes 20 seconds to answer it but handles everything else in the meantime, so once it is
+  acknowledged the other commands go ahead. A second `get_queue` would cancel the first, so that one
+  waits. Anything else that is slow and that nobody is waiting on must not share the connection that
+  volume and playback use: `client.js` sends searches and library reading over the connections in
+  `search-lines.js`.
 - **The wire format is inconsistent.** Containers use `"yes"`/`"no"`, source availability uses
   `"true"`/`"false"`, ids are strings, and the `message` field is a percent-encoded query string.
   All of that is normalised in `client.js` so no other layer has to care.
@@ -387,7 +390,7 @@ The main files:
 - `protocol.test.js` — command encoding and response parsing.
 - `client.test.js` — boots the simulator on a real socket and drives the real client through
   browsing, paging, search, all four add-criteria, queue editing, transport, grouping, favourites,
-  AUX inputs and change events.
+  AUX inputs, change events, and a receiver that takes 20 seconds to report its queue.
 - `startup.test.js` — spawns `node server/index.js` as a child process and checks it actually
   serves, including from a path containing a space and a symlink, and that bad input is rejected by
   the API rather than forwarded to the device.

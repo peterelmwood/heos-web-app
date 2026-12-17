@@ -168,6 +168,12 @@ export class MockHeosDevice extends EventEmitter {
    * @param {Record<number, number>} [options.delays] source id → how many
    *   milliseconds that source takes to answer a browse or a search
    * @param {number[]} [options.failing] source ids whose browses and searches fail
+   * @param {number} [options.queueDelayMs] how long `player/get_queue` takes to
+   *   answer. 0 (the default) answers at once. A stopped Denon AVR-S970H
+   *   acknowledges the command straight away ("command under process") and
+   *   sends the queue 20 seconds later, whatever range was asked for. It
+   *   answers other commands in the meantime, but a second `get_queue` on the
+   *   same connection cancels the first, which is then never answered.
    */
   constructor({
     host = '127.0.0.1',
@@ -179,6 +185,7 @@ export class MockHeosDevice extends EventEmitter {
     whenClipEnds = 'stop',
     delays = {},
     failing = [],
+    queueDelayMs = 0,
   } = {}) {
     super();
     this.host = host;
@@ -192,6 +199,7 @@ export class MockHeosDevice extends EventEmitter {
     this.failing = new Set(failing);
     /** Every command received, oldest first, as `{socket, path, attrs}`. */
     this.received = [];
+    this.queueDelayMs = queueDelayMs;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
     this.sockets = new Set();
@@ -248,6 +256,11 @@ export class MockHeosDevice extends EventEmitter {
 
   #handleSocket(socket) {
     socket.setEncoding('utf8');
+    // Send each reply at once. With Nagle's algorithm on, Linux holds back a
+    // reply written with no request in between (a late `get_queue` answer
+    // after its "command under process") until the client's delayed ACK,
+    // about 40 ms later.
+    socket.setNoDelay(true);
     this.sockets.add(socket);
     let buffer = '';
     socket.on('data', (chunk) => {
@@ -260,7 +273,10 @@ export class MockHeosDevice extends EventEmitter {
       }
     });
     socket.on('error', () => this.sockets.delete(socket));
-    socket.on('close', () => this.sockets.delete(socket));
+    socket.on('close', () => {
+      clearTimeout(socket.slowQueueTimer);
+      this.sockets.delete(socket);
+    });
   }
 
   #dispatch(socket, line) {
@@ -275,6 +291,12 @@ export class MockHeosDevice extends EventEmitter {
     this.received.push({ socket, path, attrs });
     if (this.received.length > 1000) this.received.shift();
 
+    if (path === 'player/get_queue' && this.queueDelayMs > 0) {
+      this.#write(socket, { command: path, result: 'success', message: 'command under process' });
+      clearTimeout(socket.slowQueueTimer);
+      socket.slowQueueTimer = setTimeout(() => this.#answer(socket, path, attrs), this.queueDelayMs);
+      return;
+    }
     const delay = path === 'browse/browse' || path === 'browse/search' ? this.delays[attrs.sid] : 0;
     if (!delay) {
       this.#answer(socket, path, attrs);
