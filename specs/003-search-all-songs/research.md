@@ -60,7 +60,9 @@ would find the first 100 songs only.
 - Within a container, stop at an empty page, or when a page is shorter than asked **and** the total agrees.
   A full page always means another read, because the total cannot be trusted.
 - Keep one entry per song, with the `cid` of the list it was first found in. A `mid` is only unique within its
-  container, so entries are the same song only if their title, artist and album are equal too.
+  container, so entries are the same song only if their titles are equal too, ignoring case, accents and
+  punctuation. **Measured**: Amazon Music lists a playlist's name as the album and credits artists differently, so
+  comparing those as well showed some 500 of 10,000 songs twice.
 
 `More..` is never matched by name, since the wording may be translated.
 

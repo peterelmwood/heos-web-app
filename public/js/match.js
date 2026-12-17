@@ -35,9 +35,10 @@ const fieldsOf = (song) => [song.name, song.artist, song.album].map((value) => S
 
 /**
  * Equal for two entries that are the same song, such as one in "Tracks" and in a playlist. A media id alone does not
- * tell: it is only unique within its container, so another folder may use it for another song.
+ * tell: it is only unique within its container, so another folder may use it for another song. The title does. Artist
+ * and album do not count: Amazon Music gives a playlist's name as the album, and credits artists differently there.
  */
-export const sameSongKey = (song) => [song.sid, song.mid, ...fieldsOf(song)].join('\n');
+export const sameSongKey = ({ sid, mid, name }) => [sid, mid, fold(name ?? '') || name].join('\n');
 
 /** Folding is the slow part, and a library is searched many times. */
 const foldedFields = new WeakMap();

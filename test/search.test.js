@@ -280,6 +280,17 @@ describe('reading a library', () => {
     assert.deepEqual(songs.map(({ cid, name }) => `${cid} ${name}`), ['a One', 'b Two']);
   });
 
+  // Both as listed by Amazon Music on a Denon AVR-S970H: in a playlist, the album is the playlist's name.
+  test('a song that a playlist describes differently is still one song', async () => {
+    const tree = {
+      root: [folder('tracks'), folder('playlist')],
+      tracks: [song(1, { name: 'Cold Day in July', artist: 'Dixie Chicks', album: 'Fly' })],
+      playlist: [song(1, { name: 'Cold Day In July', artist: 'The Chicks', album: 'Your Top Songs of 2019' })],
+    };
+    const { songs } = await readAll(fakeBrowse(tree).browse, 7);
+    assert.deepEqual(songs.map(({ album }) => album), ['Fly']);
+  });
+
   test('folders that contain each other, and a page that repeats itself, come to an end', async () => {
     const tree = { root: [folder('a')], a: [folder('b'), folder('a')], b: [folder('a'), song('x')] };
     const { browse, reads } = fakeBrowse(tree);
@@ -883,9 +894,15 @@ describe('searching in the browser', () => {
   test('different songs with the same media id are all shown', async () => {
     const { search, of, group } = setUp();
     search.run({ query: 'x', sources: [library(10)] });
-    const found = [song(1, { name: 'One', cid: 'a' }), song(1, { name: 'Two', cid: 'b' }), song(1, { name: 'One', cid: 'c' })];
+    const found = [
+      song(1, { name: 'One', cid: 'a' }),
+      song(1, { name: 'Two', cid: 'b' }),
+      song(1, { name: 'ONE', album: 'A playlist', cid: 'c' }),
+      song(2, { name: '???', cid: 'd' }),
+      song(2, { name: '!!!', cid: 'e' }),
+    ];
     await of(10).answer(answer(withSid(10, found), { list: 1 }));
-    assert.deepEqual(group(10).items.map(({ cid }) => cid), ['a', 'b']);
+    assert.deepEqual(group(10).items.map(({ cid }) => cid), ['a', 'b', 'd', 'e']);
   });
 
   test('after a failed "Show more" nothing is asked for until the user says so', async () => {
