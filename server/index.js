@@ -11,6 +11,7 @@ import { manager } from './heos/manager.js';
 import { announcer, clips } from './announce/index.js';
 import { createAnnounceRouter } from './api/announce.js';
 import { createProfilesRouter } from './api/profiles.js';
+import { createSearchRouter } from './api/search.js';
 import { headStart, loadStores } from './content/index.js';
 import { createApiRouter, apiErrorHandler } from './api/routes.js';
 import { attachWebSocket } from './ws/hub.js';
@@ -24,6 +25,7 @@ export function createApp() {
   app.use(express.json({ limit: '256kb' }));
   app.use('/api/announce', createAnnounceRouter(announcer, clips));
   app.use('/api', createProfilesRouter());
+  app.use('/api', createSearchRouter());
   app.use('/api', createApiRouter());
   app.use('/api', (req, res) => res.status(404).json({ error: `No such endpoint: ${req.method} ${req.originalUrl}` }));
   app.use(express.static(publicDir, { extensions: ['html'] }));

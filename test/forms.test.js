@@ -3,7 +3,9 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 
-import { checkEmail, checkHost, checkNotBlank, checkProfileName, checkStreamUrl, checkVoice } from '../public/js/checks.js';
+import {
+  checkEmail, checkHost, checkNotBlank, checkProfileName, checkSearchName, checkSearchQuery, checkSearchSources, checkStreamUrl, checkVoice,
+} from '../public/js/checks.js';
 import { stubSpeech, until, withServer } from './helpers.js';
 
 const accepts = (check, values) => {
@@ -29,6 +31,27 @@ describe('form checks', () => {
     const check = (name) => checkProfileName(name, [{ id: '1', name: 'Sam' }]);
     accepts(check, ['Mia', 'Samantha', 'x'.repeat(40), `  ${'x'.repeat(40)}  `]);
     refuses(check, ['', '   ', 'x'.repeat(41), 'Sam', 'sAM', '  sam ']);
+  });
+
+  test('a search is refused when blank, over 128 characters or with control characters in it', () => {
+    accepts(checkSearchQuery, ['night', '  night  ', '!!!', '東京', 'x'.repeat(128), '🎵'.repeat(128), ` ${'x'.repeat(128)} `]);
+    refuses(checkSearchQuery, ['', '   ', '\n', 'x'.repeat(129), '🎵'.repeat(129), 'a\nb', 'a\r\nheos://player/get_players', 'a\tb', 'a\u0000b', 'a\u0085b', ...NOT_TEXT]);
+  });
+
+  test("a saved search's name follows the same rules, and must not be taken in any letter case", () => {
+    const check = (name) => checkSearchName(name, [{ name: 'Dinner' }]);
+    accepts(check, ['Dinner 2', 'x'.repeat(128), '🎵'.repeat(128)]);
+    refuses(check, ['', '   ', 'x'.repeat(129), '🎵'.repeat(129), 'a\nb', 'Dinner', ' dINNER ', ...NOT_TEXT]);
+    accepts(checkSearchName, ['Dinner']);
+  });
+
+  test('a saved search covers every source, or 1 to 50 different ones', () => {
+    const sources = (count) => Array.from({ length: count }, (_, i) => ({ sid: i - 5, name: `Source ${i}` }));
+    accepts(checkSearchSources, [null, sources(1), sources(50)]);
+    refuses(checkSearchSources, [
+      undefined, [], sources(51), 'all', {}, [null], [{ sid: 1 }], [{ sid: '1', name: 'A' }], [{ sid: 1.5, name: 'A' }], [{ sid: 1, name: ' ' }],
+      [{ sid: 1, name: 'A' }, { sid: 1, name: 'B' }],
+    ]);
   });
 
   test('a device address may be an IPv4 address, an IPv6 address or a hostname', () => {

@@ -1,7 +1,8 @@
 /** Thin fetch wrapper around the server's REST API. */
 
-function request(method, url, body) {
+function request(method, url, body, { signal } = {}) {
   return send(method, url, {
+    signal,
     headers: body ? { 'content-type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -14,9 +15,9 @@ function upload(url, blob) {
 
 let profileId = null;
 
-async function send(method, url, { headers, body }) {
+async function send(method, url, { headers, body, signal }) {
   const merged = profileId ? { ...headers, 'x-heos-profile': profileId } : headers;
-  const response = await fetch(url, { method, headers: merged, body });
+  const response = await fetch(url, { method, headers: merged, body, signal });
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
@@ -69,6 +70,14 @@ export const api = {
   browse: (params) => request('GET', `/api/browse${query(params)}`),
   searchCriteria: (sid) => request('GET', `/api/search-criteria${query({ sid })}`),
   search: (params) => request('GET', `/api/search${query(params)}`),
+
+  searchSources: () => request('GET', '/api/search/sources'),
+  searchSongs: (params, options) => request('GET', `/api/search/songs${query(params)}`, undefined, options),
+  savedSearches: () => request('GET', '/api/searches'),
+  saveSearch: (search) => request('POST', '/api/searches', search),
+  renameSearch: (id, name) => request('PATCH', `/api/searches/${encodeURIComponent(id)}`, { name }),
+  deleteSearch: (id) => request('DELETE', `/api/searches/${encodeURIComponent(id)}`),
+  refreshLibrary: (sid) => request('POST', '/api/search/library/refresh', { sid }),
 
   play: (payload) => request('POST', '/api/play', payload),
   playUrl: (pid, url) => request('POST', '/api/play-url', { pid, url }),

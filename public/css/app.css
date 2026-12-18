@@ -576,6 +576,197 @@ mark.match {
   }
 }
 
+/* ----------------------------------------------------------- song search */
+
+.row__art--icon {
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+
+.row__art--icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.songsearch {
+  border-bottom: 1px solid var(--line-soft);
+  padding-bottom: 12px;
+}
+
+.songsearch .searchbar {
+  border-bottom: none;
+}
+
+.songsearch .searchbar__input:focus-within {
+  outline: 2px solid var(--accent);
+}
+
+.songsearch__sources {
+  border: none;
+  margin: 0;
+  padding: 0 14px;
+  min-width: 0;
+}
+
+.songsearch__sources legend {
+  padding: 0 0 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.songsearch__choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The boxes and the folded note beside them wrap as one row. */
+.songsearch__chips {
+  display: contents;
+}
+
+.songsearch__choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 14px 0 12px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  cursor: pointer;
+}
+
+.songsearch__choice:hover {
+  background: var(--bg-hover);
+}
+
+.songsearch__choice input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.songsearch__error,
+.songsearch__note,
+.songsearch__status,
+.songgroup__message {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.songsearch__error {
+  padding: 4px 16px 8px;
+  color: var(--danger);
+}
+
+p.songsearch__note {
+  padding: 12px 16px 0;
+}
+
+.songsearch__excluded {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.songsearch__excluded[open] {
+  flex-basis: 100%;
+}
+
+.songsearch__excluded summary {
+  width: fit-content;
+  padding: 11px 4px;
+  cursor: pointer;
+}
+
+.songsearch__excluded ul {
+  margin: 0;
+  padding: 0 4px 8px 22px;
+}
+
+.songsearch__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 12px 16px 0;
+}
+
+/* Always two lines high, so that the songs below stay where they are when the text gets shorter. */
+.songsearch__status {
+  flex: 1 1 360px;
+  line-height: 1.4;
+  min-height: 2.8em;
+}
+
+.savedsearches {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.savedsearches summary {
+  padding: 14px 16px;
+  font-weight: 600;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.savedsearches .row:hover {
+  background: none;
+}
+
+.savedsearches__open {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  text-align: left;
+}
+
+.savedsearches__open:hover .row__title {
+  color: var(--accent);
+}
+
+.savedsearches__error {
+  padding: 4px 16px 8px;
+  color: var(--text-dim);
+}
+
+.songgroup__title {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  outline: none;
+}
+
+.songgroup__count {
+  margin-left: auto;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+
+.songgroup__message {
+  padding: 4px 16px 8px;
+}
+
+.songgroup__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 16px;
+}
+
+.songgroup__actions .btn[hidden],
+.songsearch__summary .btn[hidden] {
+  display: none;
+}
+
 /* ------------------------------------------------------------------ rooms */
 
 .rooms {

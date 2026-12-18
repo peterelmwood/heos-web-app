@@ -16,7 +16,8 @@ const TABS = ['rooms', 'music', 'now', 'announce'];
 const QUIET_MS = 50;
 
 /**
- * @typedef {{tab: string, sid?: number, cid?: string}} Route
+ * @typedef {{tab: string, sid?: number, cid?: string, search?: true, saved?: string}} Route
+ *   `search` is the screen that searches every source, and `saved` the id of the saved search open in it
  * @typedef {{index: number, viewer: string, path: object[], parentIsPrevious: boolean}} Entry
  */
 
@@ -32,14 +33,20 @@ export function parseRoute(address) {
   if (trimmed === '') return { tab: 'music' };
   if (TABS.includes(trimmed.slice(1)) && trimmed.startsWith('/')) return { tab: trimmed.slice(1) };
 
+  const params = new URLSearchParams(query ?? '');
+  if (trimmed === '/music/search') {
+    const saved = params.get('saved');
+    return saved ? { tab: 'music', search: true, saved } : { tab: 'music', search: true };
+  }
   const sid = Number(/^\/music\/(-?\d+)$/.exec(trimmed)?.[1] ?? NaN);
   if (!Number.isSafeInteger(sid)) return null;
-  const cid = new URLSearchParams(query ?? '').get('cid');
+  const cid = params.get('cid');
   return cid ? { tab: 'music', sid, cid } : { tab: 'music', sid };
 }
 
 /** @param {Route} route */
-export function formatRoute({ tab, sid, cid }) {
+export function formatRoute({ tab, sid, cid, search, saved }) {
+  if (tab === 'music' && search) return `/music/search${saved ? `?${new URLSearchParams({ saved })}` : ''}`;
   if (tab !== 'music' || sid === undefined) return `/${tab}`;
   return `/music/${sid}${cid ? `?${new URLSearchParams({ cid })}` : ''}`;
 }

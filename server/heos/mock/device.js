@@ -13,6 +13,7 @@ import { parseWav, sniffAudio } from '../../announce/wav.js';
 import { parseCommand, stringifyAttributes, SOURCE_IDS, URL_STREAM_TITLE } from '../protocol.js';
 import {
   art,
+  catalogueTracks,
   findStation,
   findTrack,
   initialFavorites,
@@ -30,6 +31,10 @@ const TICK_MS = 1000;
 /** How much of a stream the simulator reads to work out what it was given. */
 const PROBE_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 5000;
+/** Amazon Music ends each stretch of a long list with a folder named `More..` that holds the rest. */
+const AMAZON_STRETCH = 30;
+/** What Tidal says to put in front of a search term to make the container id of its results. */
+const TIDAL_TRACKS_PREFIX = 'SEARCHED_TRACKS-';
 
 /** Default fetch policy: only this machine. */
 function isLoopbackUrl(url) {
@@ -84,6 +89,7 @@ class HeosError extends Error {
 }
 
 const INVALID_ID = (text = 'Invalid ID') => new HeosError(6, text);
+const SYSTEM_ERROR = (text = 'System error') => new HeosError(12, text);
 const UNSUPPORTED = (text = 'Command not supported') => new HeosError(4, text);
 
 function parseRange(range, fallbackCount = 100) {
@@ -159,6 +165,9 @@ export class MockHeosDevice extends EventEmitter {
    *   the stream in its queue and carries on to the entry after it. `error`:
    *   that entry cannot be played, so a playback error is reported before the
    *   stop. `next`: that entry can be played, so it starts, with no stop at all.
+   * @param {Record<number, number>} [options.delays] source id → how many
+   *   milliseconds that source takes to answer a browse or a search
+   * @param {number[]} [options.failing] source ids whose browses and searches fail
    * @param {number} [options.queueDelayMs] how long `player/get_queue` takes to
    *   answer. 0 (the default) answers at once. A stopped Denon AVR-S970H
    *   acknowledges the command straight away ("command under process") and
@@ -174,6 +183,8 @@ export class MockHeosDevice extends EventEmitter {
     bufferMs = 0,
     urlStreamStyle = 'station',
     whenClipEnds = 'stop',
+    delays = {},
+    failing = [],
     queueDelayMs = 0,
   } = {}) {
     super();
@@ -184,6 +195,10 @@ export class MockHeosDevice extends EventEmitter {
     this.bufferMs = bufferMs;
     this.urlStreamStyle = urlStreamStyle;
     this.whenClipEnds = whenClipEnds;
+    this.delays = { ...delays };
+    this.failing = new Set(failing);
+    /** Every command received, oldest first, as `{socket, path, attrs}`. */
+    this.received = [];
     this.queueDelayMs = queueDelayMs;
     this.server = null;
     /** @type {Set<net.Socket & {heosRegistered?: boolean}>} */
@@ -273,6 +288,8 @@ export class MockHeosDevice extends EventEmitter {
       this.#write(socket, { command: 'system/unknown', result: 'fail', message: 'eid=2&text=Invalid Command' });
       return;
     }
+    this.received.push({ socket, path, attrs });
+    if (this.received.length > 1000) this.received.shift();
 
     if (path === 'player/get_queue' && this.queueDelayMs > 0) {
       this.#write(socket, { command: path, result: 'success', message: 'command under process' });
@@ -280,7 +297,16 @@ export class MockHeosDevice extends EventEmitter {
       socket.slowQueueTimer = setTimeout(() => this.#answer(socket, path, attrs), this.queueDelayMs);
       return;
     }
-    this.#answer(socket, path, attrs);
+    const delay = path === 'browse/browse' || path === 'browse/search' ? this.delays[attrs.sid] : 0;
+    if (!delay) {
+      this.#answer(socket, path, attrs);
+      return;
+    }
+    // A device says at once that it is working on it, and answers for real later.
+    this.#write(socket, { command: path, result: 'success', message: 'command under process' });
+    setTimeout(() => {
+      if (socket.writable) this.#answer(socket, path, attrs);
+    }, delay).unref();
   }
 
   #answer(socket, path, attrs) {
@@ -788,10 +814,14 @@ export class MockHeosDevice extends EventEmitter {
   #browse(attrs) {
     const sid = Number(attrs.sid);
     const cid = attrs.cid;
+    if (this.failing.has(sid)) throw SYSTEM_ERROR();
     switch (sid) {
       case SOURCE_IDS.LOCAL_MUSIC:
+        return this.#browseResult(attrs, this.#browseLibrary(cid), this.#browseOptions(cid));
       case SOURCE_IDS.AMAZON:
-        return this.#browseResult(attrs, this.#browseLibrary(sid, cid), this.#browseOptions(sid, cid));
+        return this.#browseResult(attrs, this.#browseAmazon(cid));
+      case SOURCE_IDS.TIDAL:
+        return this.#browseResult(attrs, this.#browseTidal(cid));
       case SOURCE_IDS.PLAYLISTS:
         return this.#browseResult(attrs, this.#browsePlaylists(cid));
       case SOURCE_IDS.HISTORY:
@@ -818,23 +848,19 @@ export class MockHeosDevice extends EventEmitter {
     }
   }
 
-  #browseOptions(sid, cid) {
+  #browseOptions(cid) {
     if (cid) return undefined;
     return [{ browse: [{ id: '19', name: 'Add to HEOS Favorites' }] }];
   }
 
-  #browseLibrary(sid, cid) {
+  #browseLibrary(cid) {
     if (!cid) {
-      const roots = [
+      return [
         containerItem({ name: 'Artists', cid: 'artists', playable: 'no', image: art('Artists') }),
         containerItem({ name: 'Albums', cid: 'albums', playable: 'no', image: art('Albums') }),
         containerItem({ name: 'Genres', cid: 'genres', playable: 'no', image: art('Genres') }),
         containerItem({ name: 'Songs', cid: 'songs', playable: 'yes', image: art('Songs') }),
       ];
-      if (sid === SOURCE_IDS.AMAZON) {
-        roots.push(containerItem({ name: 'My Playlists', cid: 'playlists', playable: 'no', image: art('My Playlists') }));
-      }
-      return roots;
     }
     if (cid === 'artists') {
       return library.artists.map((artist) =>
@@ -853,11 +879,6 @@ export class MockHeosDevice extends EventEmitter {
       );
     }
     if (cid === 'songs') return library.tracks.map(trackItem);
-    if (cid === 'playlists') {
-      return playlists.map((playlist) =>
-        containerItem({ name: playlist.name, cid: playlist.cid, image: playlist.image, type: 'playlist' }),
-      );
-    }
     if (cid.startsWith('artist:')) {
       const artist = library.artists.find((entry) => entry.cid === cid);
       if (!artist) throw INVALID_ID('Unknown artist');
@@ -879,8 +900,61 @@ export class MockHeosDevice extends EventEmitter {
       if (!album) throw INVALID_ID('Unknown album');
       return album.tracks.map(trackItem);
     }
-    if (cid.startsWith('playlist:')) return this.#browsePlaylists(cid);
     throw INVALID_ID(`Unknown container ${cid}`);
+  }
+
+  /**
+   * Amazon Music as a Denon AVR-S970H shows it: the service's own catalogue beside "My Music", which is the user's.
+   * A long list is cut into stretches. Each ends with a folder named `More..` that is counted with the songs, so the
+   * total is that of the stretch and not of the list.
+   */
+  #browseAmazon(cid) {
+    const folder = (name, id, extra) => containerItem({ name, cid: id, image: art(name), playable: 'no', ...extra });
+    if (!cid) {
+      return [
+        folder('Playlists', 'catalogue/playlists/'),
+        folder('Stations', 'catalogue/stations/'),
+        folder('Charts', 'catalogue/charts/'),
+        folder('My Music', 'library/'),
+      ];
+    }
+    if (cid === 'library/') {
+      return [
+        folder('Playlists', 'library/playlists/'),
+        folder('Artists', 'library/artists/'),
+        folder('Albums', 'library/albums/'),
+        folder('Tracks', 'library/tracks/'),
+        folder('Genres', 'library/genres/'),
+      ];
+    }
+    if (cid === 'catalogue/stations/') return [];
+    if (cid === 'catalogue/playlists/' || cid === 'catalogue/charts/') {
+      return [folder('Everyone Knows These', 'catalogue/playlists/1', { type: 'playlist', playable: 'yes' })];
+    }
+    if (cid === 'catalogue/playlists/1') return catalogueTracks.map(trackItem);
+
+    const [, list, id, token] = /^library\/(\w+)\/([^?]*)(?:\?next=(\d+))?$/.exec(cid) ?? [];
+    const start = Number(token ?? 0);
+    const inside = (items) => items.map((item) => ({ ...item, cid: `library/${item.type}s/${item.cid}` }));
+    let items;
+    if (list === 'playlists') items = id ? this.#browsePlaylists(id) : inside(this.#browsePlaylists());
+    else if (list === 'tracks' && !id) items = library.tracks.map(trackItem);
+    else if (['artists', 'albums', 'genres'].includes(list)) {
+      items = this.#browseLibrary(id || list);
+      if (items[0]?.container === 'yes') items = inside(items);
+    } else throw INVALID_ID(`Unknown container ${cid}`);
+
+    const stretch = items.slice(start, start + AMAZON_STRETCH);
+    if (start + AMAZON_STRETCH < items.length) {
+      stretch.push(folder('More..', `library/${list}/${id}?next=${start + AMAZON_STRETCH}`));
+    }
+    return stretch;
+  }
+
+  #browseTidal(cid) {
+    if (!cid) return [containerItem({ name: "What's New", cid: 'new', playable: 'no', image: art("What's New") })];
+    if (cid === 'new') return this.#browseLibrary('albums').slice(0, 3);
+    return this.#browseLibrary(cid);
   }
 
   #browsePlaylists(cid) {
@@ -939,15 +1013,21 @@ export class MockHeosDevice extends EventEmitter {
   }
 
   #searchCriteria({ sid }) {
-    const criteria =
-      Number(sid) === SOURCE_IDS.TUNEIN
-        ? [{ name: 'Station', scid: '4', wildcard: 'yes' }]
-        : [
-            { name: 'Artist', scid: '1', wildcard: 'yes' },
-            { name: 'Album', scid: '2', wildcard: 'yes' },
-            { name: 'Track', scid: '3', wildcard: 'yes' },
-          ];
-    return { message: { sid }, payload: criteria };
+    const byArtistAndAlbum = [
+      { name: 'Artist', scid: '1', wildcard: 'yes' },
+      { name: 'Album', scid: '2', wildcard: 'yes' },
+    ];
+    const criteria = {
+      [SOURCE_IDS.TUNEIN]: [{ name: 'Station', scid: '4', wildcard: 'yes' }],
+      [SOURCE_IDS.LOCAL_MUSIC]: [...byArtistAndAlbum, { name: 'Track', scid: '3', wildcard: 'yes' }],
+      [SOURCE_IDS.TIDAL]: [
+        ...byArtistAndAlbum,
+        { name: 'Track', scid: '3', wildcard: 'no', playable: 'yes', cid: TIDAL_TRACKS_PREFIX },
+        { name: 'Playlist', scid: '6', wildcard: 'no' },
+      ],
+    };
+    // Everything else, Amazon Music included, offers no search at all.
+    return { message: { sid }, payload: criteria[sid] ?? [] };
   }
 
   #search(attrs) {
@@ -955,10 +1035,13 @@ export class MockHeosDevice extends EventEmitter {
     const query = String(attrs.search ?? '').trim().toLowerCase();
     const scid = Number(attrs.scid || 0);
     if (!query) throw INVALID_ID('Empty search');
+    if (this.failing.has(sid) || sid === SOURCE_IDS.AMAZON) throw SYSTEM_ERROR();
 
     let items = [];
     if (sid === SOURCE_IDS.TUNEIN) {
       items = stations.filter((station) => station.name.toLowerCase().includes(query)).map(stationItem);
+    } else if (scid === 6) {
+      items = this.#browsePlaylists().filter((playlist) => playlist.name.toLowerCase().includes(query));
     } else {
       const matchArtists = library.artists
         .filter((artist) => artist.name.toLowerCase().includes(query))
@@ -969,8 +1052,10 @@ export class MockHeosDevice extends EventEmitter {
           ...containerItem({ name: album.title, cid: album.cid, image: album.image, type: 'album' }),
           artist: album.artist,
         }));
+      // Streaming services also find songs by their artist.
+      const searched = (track) => (sid === SOURCE_IDS.TIDAL ? `${track.title} ${track.artist}` : track.title);
       const matchTracks = library.tracks
-        .filter((track) => track.title.toLowerCase().includes(query))
+        .filter((track) => searched(track).toLowerCase().includes(query))
         .map(trackItem);
       if (scid === 1) items = matchArtists;
       else if (scid === 2) items = matchAlbums;
@@ -999,6 +1084,12 @@ export class MockHeosDevice extends EventEmitter {
       return [];
     }
     if (!cid) return [];
+    if (Number(sid) === SOURCE_IDS.AMAZON) {
+      const [, list, id] = /^library\/(\w+)\/([^?]*)/.exec(cid) ?? [];
+      if (cid === 'catalogue/playlists/1') return catalogueTracks;
+      if (list === 'tracks') return library.tracks;
+      return id ? this.#resolveTracks({ cid: id }) : [];
+    }
     if (Number(sid) === SOURCE_IDS.PLAYLISTS || cid.startsWith('playlist:')) {
       return playlists.find((entry) => entry.cid === cid)?.tracks ?? [];
     }
@@ -1018,6 +1109,7 @@ export class MockHeosDevice extends EventEmitter {
   #addToQueue(attrs) {
     const player = this.#player(attrs.pid);
     const aid = Number(attrs.aid || 1);
+    if (Number(attrs.sid) === SOURCE_IDS.TIDAL && attrs.mid && !attrs.cid) throw INVALID_ID('A container id is required');
     const tracks = this.#resolveTracks(attrs);
     if (!tracks.length) throw INVALID_ID('Nothing to enqueue');
 

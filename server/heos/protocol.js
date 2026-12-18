@@ -32,9 +32,13 @@ const RESERVED = {
  * happy with raw spaces and unicode in search terms but choke when `&`, `=`
  * or `%` arrive unescaped, and some firmware revisions reject the over-eager
  * escaping that `encodeURIComponent` produces for characters like `'`.
+ *
+ * A line break would end the command and start a second one, so it becomes a space.
  */
 export function encodeValue(value) {
-  return String(value).replace(/[&=%]/g, (char) => RESERVED[char]);
+  return String(value)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[&=%]/g, (char) => RESERVED[char]);
 }
 
 /** Decode a percent encoded attribute value coming back from a device. */

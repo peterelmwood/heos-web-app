@@ -1162,7 +1162,11 @@ describe('forms accept only valid input', { skip: process.env.HEOS_SKIP_BROWSER_
   test('the not-connected screen asks with the same form, and dismissing it sends nothing', async (t) => {
     if (!browser) return t.skip('no Chromium available');
     const { page, sent } = await openForForms({
-      before: (fresh) => fresh.route('**/api/status', (route) => route.fulfill({ json: { connected: false, mode: 'disconnected', discovered: [] } })),
+      before: async (fresh) => {
+        await fresh.route('**/api/status', (route) => route.fulfill({ json: { connected: false, mode: 'disconnected', discovered: [] } }));
+        // The server also sends its real status over this socket, which would hide the screen again.
+        await fresh.routeWebSocket('**/ws', () => {});
+      },
     });
     try {
       page.on('dialog', (dialog) => dialog.dismiss());
@@ -1345,32 +1349,33 @@ async function openAlbum(page) {
   await assertAt(page, ALBUM.address, { level: ALBUM.name });
 }
 
-describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
-  const scenario = (name, body) =>
-    test(name, async (t) => {
-      if (!browser) return t.skip('no Chromium available');
-      const pages = [];
-      const profiles = [];
-      const open = async (...args) => {
-        const opened = await openAt(...args);
-        pages.push(opened.page);
-        return opened;
-      };
-      const createProfile = async (name, kind) => {
-        const created = await postJson('/api/profiles', { name: `${name} ${Date.now()}`, kind });
-        assert.equal(created.status, 201);
-        const { profile } = await created.json();
-        profiles.push(profile);
-        return profile;
-      };
-      try {
-        await body({ open, createProfile });
-      } finally {
-        for (const page of pages) await page.close();
-        for (const { id } of profiles) await fetch(`${BASE}/api/profiles/${id}`, { method: 'DELETE' });
-      }
-    });
+/** A test with its own pages and profiles, which are cleaned up afterwards. */
+const scenario = (name, body) =>
+  test(name, async (t) => {
+    if (!browser) return t.skip('no Chromium available');
+    const pages = [];
+    const profiles = [];
+    const open = async (...args) => {
+      const opened = await openAt(...args);
+      pages.push(opened.page);
+      return opened;
+    };
+    const createProfile = async (name, kind) => {
+      const created = await postJson('/api/profiles', { name: `${name} ${Date.now()}`, kind });
+      assert.equal(created.status, 201);
+      const { profile } = await created.json();
+      profiles.push(profile);
+      return profile;
+    };
+    try {
+      await body({ open, createProfile });
+    } finally {
+      for (const page of pages) await page.close();
+      for (const { id } of profiles) await fetch(`${BASE}/api/profiles/${id}`, { method: 'DELETE' });
+    }
+  });
 
+describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
   // ------------------------------------------------------ going back and forward
 
   scenario('Back and Forward retrace Music levels and tabs', async ({ open }) => {
@@ -1805,12 +1810,14 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
         : { key: 'f', name: 'Vinyl Rips', type: 'container', sid: SERVER.sid, cid: 'f/1?&', container: true, playable: false };
       return route.fulfill({ json: { items: [item], total: 1, options: [] } });
     });
+    await page.route(`**/api/search-criteria?sid=${SERVER.sid}`, (route) => route.fulfill({ json: { criteria: [{ scid: 3, name: 'Track' }] } }));
   };
 
   scenario('a server listed only inside Local Music can be reloaded and linked to', async ({ open }) => {
     const { page, errors } = await open('/', { before: atticServer });
     await openLevel(page, 'Local Music');
     await openLevel(page, SERVER.name);
+    await page.getByLabel(`Search ${SERVER.name}`).waitFor();
     await openLevel(page, 'Vinyl Rips');
     const { address } = await whereAmI(page);
     assert.ok(address.startsWith(`/music/${SERVER.sid}?cid=`), address);
@@ -1836,6 +1843,7 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
     const row = 'Aux In 1';
     await assertAt(page, address, { level: 'Study', row });
     assert.equal(await page.getByText(/more/i).count(), 0, 'nothing more to load');
+    assert.equal(await page.locator('#screen-music .searchbar').count(), 0, 'inputs cannot be searched');
     await page.reload({ waitUntil: 'networkidle' });
     await assertAt(page, address, { level: 'Study', row });
     await page.goBack();
@@ -2063,6 +2071,376 @@ describe('browser history', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' 
     await page.evaluate(() => history.back());
     await sheetClosed(page);
     await assertAt(page, '/music', { level: 'Music' });
+  });
+});
+
+describe('searching songs in every source', { skip: process.env.HEOS_SKIP_BROWSER_TESTS === '1' }, () => {
+  const AMAZON = 13;
+  const TIDAL = 10;
+  const PLAYLISTS = 1025;
+
+  const queryBox = (page) => page.getByRole('searchbox', { name: 'Search songs' });
+  const searchButton = (page) => page.locator('#screen-music').getByRole('button', { name: 'Search', exact: true });
+  const group = (page, sid) => page.locator(`.songgroup[data-sid="${sid}"]`);
+  const songs = (page, sid) => group(page, sid).locator('.row');
+  const titles = (page, sid) => group(page, sid).locator('.row__title').allInnerTexts();
+  const status = (page) => page.locator('.songsearch__status');
+  const searches = (requests) => requests.filter(({ path }) => path.startsWith('/api/search/songs')).map(({ path }) => new URLSearchParams(path.split('?')[1]));
+
+  /** Answer the searches of one source in place of the server. `reply` gets the request's parameters. */
+  const replyFor = (page, sid, reply) =>
+    page.route(new RegExp(`/api/search/songs\\?sid=${sid}&`), async (route) => {
+      const result = await reply(new URL(route.request().url()).searchParams, route);
+      if (result) await route.fulfill(result).catch(() => {}); // The page may have dropped the request.
+    });
+  const song = (sid, number, extra) => ({ type: 'song', name: `Night Song ${number}`, artist: 'Someone', album: 'Nights', sid, mid: `m${number}`, cid: 'c', container: false, playable: true, ...extra });
+  const songsFrom = (sid, from, count) => Array.from({ length: count }, (_, i) => song(sid, from + i));
+  const answer = (sid, items, extra) => ({ json: { sid, items, next: items.length, more: false, reading: null, truncated: false, error: null, list: null, ...extra } });
+
+  const search = async (page, query) => {
+    await queryBox(page).fill(query);
+    await until(() => searchButton(page).isEnabled(), { message: 'Search to be enabled' });
+    await queryBox(page).press('Enter');
+  };
+  const finished = (page) => until(async () => /^(Showing|No songs)/.test(await status(page).innerText()) && !/Still/.test(await status(page).innerText()), { message: 'the search to finish' });
+
+  scenario('songs are found in services, libraries and playlists, and play from each', async ({ open }) => {
+    const { page, errors, requests } = await open('/');
+    await page.getByRole('button', { name: 'Search songs' }).click();
+    await assertAt(page, '/music/search', { level: 'Search songs' });
+    assert.equal(await page.title(), 'Search songs · HEOS');
+    const excluded = page.getByText('TuneIn: radio stations only');
+    await page.getByText("3 sources can't be searched").waitFor();
+    assert.equal(await excluded.isVisible(), false, 'the reasons stay out of the way');
+    await page.getByText("3 sources can't be searched").click();
+    await excluded.waitFor();
+    for (const name of ['Local Music', 'Playlists', 'History', 'Amazon Music', 'Tidal']) {
+      assert.ok(await page.getByRole('checkbox', { name, exact: true }).isChecked(), name);
+    }
+
+    await search(page, 'night');
+    await finished(page);
+    assert.match(await status(page).innerText(), /^Showing \d+ songs from \d sources\.$/);
+    assert.equal(await group(page, AMAZON).getByText('Your library only').count(), 1);
+    assert.equal(await group(page, TIDAL).getByText('Your library only').count(), 0);
+    for (const sid of [AMAZON, TIDAL]) {
+      assert.ok((await titles(page, sid)).includes('Night Bus'), `source ${sid}`);
+      const played = page.waitForResponse('**/api/play');
+      await songs(page, sid).filter({ hasText: 'Night Bus' }).click();
+      const response = await played;
+      assert.equal(response.status(), 200);
+      const { cid } = response.request().postDataJSON();
+      assert.ok(cid.startsWith(sid === TIDAL ? 'SEARCHED_TRACKS-night' : 'library/tracks/'), cid);
+    }
+    await page.locator('.songgroup .row--active', { hasText: 'Night Bus' }).first().waitFor();
+    assert.deepEqual(new Set(searches(requests).map((params) => params.get('q'))), new Set(['night']));
+
+    const { address, title } = await whereAmI(page);
+    assert.deepEqual([address, title], ['/music/search', 'Search songs · HEOS'], 'what was searched for stays private');
+    await upArrow(page).click();
+    await assertAt(page, '/music', { level: 'Music' });
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('Search is only possible with a valid query and a source', async ({ open }) => {
+    const { page, requests } = await open('/music/search');
+    await assertAt(page, '/music/search', { level: 'Search songs' });
+    await page.getByRole('checkbox', { name: 'Tidal' }).waitFor();
+    const explanation = page.locator('.songsearch__error');
+    for (const query of ['', '   ', 'x'.repeat(129)]) {
+      await queryBox(page).fill(query);
+      assert.ok(await searchButton(page).isDisabled(), JSON.stringify(query));
+      await queryBox(page).press('Enter');
+    }
+    await explanation.filter({ hasText: 'at most 128 characters' }).waitFor();
+    assert.equal(await queryBox(page).getAttribute('aria-invalid'), 'true');
+
+    await queryBox(page).fill('x'.repeat(128));
+    assert.ok(await searchButton(page).isEnabled());
+    assert.equal(await queryBox(page).getAttribute('aria-invalid'), null);
+    const boxes = page.locator('.songsearch__choice input');
+    for (const box of await boxes.all()) await box.uncheck();
+    await explanation.filter({ hasText: 'Choose at least one source' }).waitFor();
+    assert.ok(await searchButton(page).isDisabled());
+    await queryBox(page).press('Enter');
+    assert.deepEqual(searches(requests), []);
+
+    await page.getByRole('checkbox', { name: 'Tidal' }).check();
+    await searchButton(page).click();
+    await finished(page);
+    assert.deepEqual(searches(requests).map((params) => Number(params.get('sid'))), [TIDAL]);
+    assert.equal(await group(page, TIDAL).getByText('No songs found').count(), 1);
+  });
+
+  scenario('a slow source and a failing one do not hold up the others', async ({ open }) => {
+    let release;
+    const slow = new Promise((resolve) => { release = resolve; });
+    let fail = true;
+    const { page } = await open('/music/search', {
+      before: async (fresh) => {
+        await replyFor(fresh, TIDAL, async () => { await slow; return answer(TIDAL, songsFrom(TIDAL, 1, 2)); });
+        await replyFor(fresh, 1024, (params, route) => (fail ? { status: 400, json: { error: 'System error' } } : void route.continue()));
+      },
+    });
+    await search(page, 'night');
+    await group(page, 1024).getByText('Could not search: System error').waitFor();
+    await group(page, TIDAL).getByText('Searching…').waitFor();
+    await songs(page, AMAZON).first().waitFor();
+    assert.match(await status(page).innerText(), /Still searching 1 source\./);
+
+    // What is on screen stays where it is, and so does the keyboard, when more arrives.
+    const first = songs(page, AMAZON).first();
+    const { y } = await first.boundingBox();
+    await queryBox(page).pressSequentially(' and');
+    release();
+    await songs(page, TIDAL).first().waitFor();
+    assert.equal((await first.boundingBox()).y, y);
+    assert.equal(await queryBox(page).inputValue(), 'night and');
+    assert.ok(await queryBox(page).evaluate((box) => box === document.activeElement));
+
+    fail = false;
+    await group(page, 1024).getByRole('button', { name: 'Try again' }).click();
+    await songs(page, 1024).first().waitFor();
+    assert.ok((await whereAmI(page)).focusVisible);
+  });
+
+  scenario('a library shows what has been found while it is read', async ({ open }) => {
+    let read = false;
+    const { page } = await open('/music/search', {
+      before: (fresh) =>
+        replyFor(fresh, AMAZON, (params) => {
+          const start = Number(params.get('start'));
+          if (read) return answer(AMAZON, songsFrom(AMAZON, start, 60 - start).slice(0, Number(params.get('limit'))), { next: Math.min(60, start + Number(params.get('limit'))), more: start + Number(params.get('limit')) < 60, list: 1 });
+          return answer(AMAZON, start ? [] : songsFrom(AMAZON, 0, 3), { next: 3, reading: { songs: 1200 }, list: 1 });
+        }),
+    });
+    await search(page, 'night');
+    await group(page, AMAZON).getByText('1,200 songs read so far').waitFor();
+    assert.equal(await songs(page, AMAZON).count(), 3);
+    const box = page.getByRole('checkbox', { name: 'History' });
+    await box.focus();
+    read = true;
+    await until(async () => (await songs(page, AMAZON).count()) === 50, { message: 'the rest of the songs' });
+    assert.ok(await box.evaluate((element) => element === document.activeElement), 'the checkbox keeps the focus');
+    await group(page, AMAZON).getByRole('button', { name: 'Show more' }).click();
+    await until(async () => (await songs(page, AMAZON).count()) === 60, { message: 'more songs' });
+    assert.deepEqual(await titles(page, AMAZON), songsFrom(AMAZON, 0, 60).map(({ name }) => name));
+    assert.ok((await whereAmI(page)).focusVisible);
+
+    const refreshed = page.waitForRequest('**/api/search/library/refresh');
+    await group(page, AMAZON).getByRole('button', { name: 'Read again' }).click();
+    assert.deepEqual((await refreshed).postDataJSON(), { sid: AMAZON });
+  });
+
+  scenario('the search is still there after visiting another screen, and not after a reload', async ({ open }) => {
+    const { page, requests } = await open('/music/search');
+    await search(page, 'night');
+    await finished(page);
+    const found = await titles(page, TIDAL);
+    const count = searches(requests).length;
+    await page.locator('#screen-music .scroll').evaluate((element) => { element.scrollTop = 200; });
+    await openTab(page, 'rooms');
+    await assertAt(page, '/rooms');
+    await page.goBack();
+    await assertAt(page, '/music/search', { level: 'Search songs' });
+    assert.equal(await queryBox(page).inputValue(), 'night');
+    assert.deepEqual(await titles(page, TIDAL), found);
+    assert.equal(await page.locator('#screen-music .scroll').evaluate((element) => element.scrollTop), 200);
+    assert.equal(searches(requests).length, count, 'nothing is searched again');
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertAt(page, '/music/search', { level: 'Search songs' });
+    assert.equal(await queryBox(page).inputValue(), '');
+    await page.goBack();
+  });
+
+  scenario('a new search replaces the old one, even if that answers later', async ({ open }) => {
+    let release;
+    const slow = new Promise((resolve) => { release = resolve; });
+    const { page, errors } = await open('/music/search', {
+      before: (fresh) =>
+        replyFor(fresh, TIDAL, async (params, route) => {
+          if (params.get('q') !== 'old') return void route.continue();
+          await slow;
+          return answer(TIDAL, [song(TIDAL, 1, { name: 'Old Result' })]);
+        }),
+    });
+    await search(page, 'old');
+    await group(page, TIDAL).getByText('Searching…').waitFor();
+    await search(page, 'night');
+    release();
+    await finished(page);
+    assert.ok((await titles(page, TIDAL)).includes('Night Bus'));
+    assert.equal(await page.getByText('Old Result').count(), 0);
+    assert.deepEqual(errors.filter((error) => error.startsWith('pageerror')), []);
+  });
+
+  scenario('a kid sees only allowed songs, and the next person sees nothing of the search', async ({ open, createProfile }) => {
+    const kid = await createProfile('Searcher', 'kid');
+    const { page } = await open('/music/search', { profileId: kid.id });
+    await search(page, 'yuki');
+    await until(async () => (await songs(page, TIDAL).count()) === 4, { message: "the kid's songs" });
+    await group(page, TIDAL).getByText('3 hidden').waitFor();
+    for (const name of ['Afterparty', 'Bubblegum Static', 'Supercut']) {
+      assert.equal(await page.locator('.songgroup').getByText(name, { exact: true }).count(), 0, name);
+    }
+
+    await page.locator('button.profilechip').click();
+    await page.locator('.sheet__item', { hasText: 'No profile' }).click();
+    await assertAt(page, '/music', { level: 'Music', focus: false });
+    await page.getByRole('button', { name: 'Search songs' }).click();
+    await assertAt(page, '/music/search', { level: 'Search songs' });
+    assert.equal(await queryBox(page).inputValue(), '');
+    assert.equal(await page.locator('.songgroup').count(), 0);
+    await page.goBack();
+    await assertAt(page, '/music', { level: 'Music' });
+    await page.goForward();
+    await assertAt(page, '/music/search');
+    assert.equal(await page.locator('.songgroup').count(), 0);
+  });
+
+  scenario('a song that passes its check appears at the end of its group by itself', async ({ open, createProfile }) => {
+    const kid = await createProfile('Waiter', 'kid');
+    let checked = false;
+    const { page } = await open('/music/search', {
+      profileId: kid.id,
+      before: (fresh) =>
+        replyFor(fresh, TIDAL, () =>
+          checked
+            ? answer(TIDAL, songsFrom(TIDAL, 1, 3), { next: 4, hidden: 1, checking: 0 })
+            : answer(TIDAL, [song(TIDAL, 2), song(TIDAL, 3)], { next: 4, hidden: 0, checking: 2 }),
+        ),
+    });
+    await search(page, 'night');
+    await group(page, TIDAL).getByText('Checking 2…').waitFor();
+    checked = true;
+    await page.evaluate(async () => (await import('/js/store.js')).store.emit('verdicts', 2));
+    await group(page, TIDAL).getByText('1 hidden').waitFor();
+    assert.deepEqual(await titles(page, TIDAL), ['Night Song 2', 'Night Song 3', 'Night Song 1']);
+  });
+
+  const nobody = { 'x-heos-profile': '' };
+  const savedSearches = async (profileId) => (await (await fetch(`${BASE}/api/searches`, { headers: profileId ? { 'x-heos-profile': profileId } : nobody })).json()).searches;
+  const saveSearch = async (profileId, search) => {
+    const response = await fetch(`${BASE}/api/searches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-heos-profile': profileId },
+      body: JSON.stringify({ sources: null, ...search }),
+    });
+    assert.equal(response.status, 201);
+    return (await response.json()).search;
+  };
+  const savedRow = (page, name) => page.locator('.savedsearches .row').filter({ has: page.locator('.row__title').getByText(name, { exact: true }) });
+  const nameBox = (page) => page.locator('.sheet').getByLabel('Name', { exact: true });
+
+  scenario('a search is saved by name, and opened again from another device', async ({ open, createProfile }) => {
+    const { id: profileId } = await createProfile('Keeper', 'adult');
+    const { page, errors } = await open('/music/search', { profileId });
+    const save = page.getByRole('button', { name: 'Save search' });
+    await page.getByRole('checkbox', { name: 'Tidal' }).waitFor();
+    assert.equal(await save.count(), 0, 'there is nothing to save yet');
+    for (const name of ['Local Music', 'Playlists', 'History', 'Amazon Music']) await page.getByRole('checkbox', { name, exact: true }).uncheck();
+    await search(page, 'night');
+    await finished(page);
+
+    await save.click();
+    assert.equal(await nameBox(page).inputValue(), 'night');
+    await assertButtons(page, nameBox(page), ['Save'], ['', '   ', 'x'.repeat(129)], false);
+    await nameBox(page).fill('Late nights');
+    await sheetButton(page, 'Save').click();
+    await page.locator('.toast', { hasText: 'Saved Late nights' }).waitFor();
+    await sheetClosed(page);
+    const [saved, ...others] = await savedSearches(profileId);
+    assert.deepEqual([saved, others], [{ id: saved.id, name: 'Late nights', query: 'night', sources: [{ sid: TIDAL, name: 'Tidal' }] }, []]);
+
+    // The same profile on another device.
+    const { page: other, requests } = await open('/music/search', { profileId });
+    await savedRow(other, 'Late nights').getByRole('button').first().click();
+    const address = `/music/search?saved=${saved.id}`;
+    await assertAt(other, address, { level: 'Late nights' });
+    await finished(other);
+    assert.ok((await titles(other, TIDAL)).includes('Night Bus'));
+    assert.equal(await queryBox(other).inputValue(), 'night');
+    assert.deepEqual(new Set(searches(requests).map((params) => Number(params.get('sid')))), new Set([TIDAL]));
+    assert.equal(await other.title(), 'Search songs · HEOS', 'its name stays private');
+
+    const before = searches(requests).length;
+    await other.reload({ waitUntil: 'networkidle' });
+    await assertAt(other, address, { level: 'Late nights' });
+    await finished(other);
+    assert.ok(searches(requests).length > before, 'it runs again');
+    assert.ok((await titles(other, TIDAL)).includes('Night Bus'));
+    await other.goBack();
+    await assertAt(other, '/music/search', { level: 'Search songs' });
+    assert.deepEqual(errors, []);
+  });
+
+  scenario('a saved search is renamed and deleted, with only valid names', async ({ open, createProfile }) => {
+    const { id: profileId } = await createProfile('Tidy', 'adult');
+    await saveSearch(profileId, { name: 'Night', query: 'night' });
+    await saveSearch(profileId, { name: 'Other', query: 'other' });
+    let refuse = false;
+    const { page } = await open('/music/search', {
+      profileId,
+      before: (fresh) =>
+        fresh.route('**/api/searches', (route) =>
+          refuse && route.request().method() === 'POST' ? route.fulfill({ status: 400, json: { error: 'Disk is full' } }) : route.continue(),
+        ),
+    });
+    const options = (name) => savedRow(page, name).getByRole('button', { name: `Options for ${name}` });
+
+    await options('Other').click();
+    await sheetButton(page, 'Rename').click();
+    assert.equal(await nameBox(page).inputValue(), 'Other');
+    await assertButtons(page, nameBox(page), ['Rename'], ['', ' ', 'Other', 'NIGHT'], false);
+    await assertButtons(page, nameBox(page), ['Rename'], ['OTHER'], true);
+    await sheetButton(page, 'Rename').click();
+    await savedRow(page, 'OTHER').waitFor();
+
+    await search(page, 'night');
+    await finished(page);
+    await page.getByRole('button', { name: 'Save search' }).click();
+    assert.equal(await nameBox(page).inputValue(), 'night (2)', 'the query is taken as a name');
+    await assertButtons(page, nameBox(page), ['Save'], ['night'], false);
+    await nameBox(page).fill('Mine');
+    refuse = true;
+    await sheetButton(page, 'Save').click();
+    await page.locator('.toast', { hasText: 'Disk is full' }).waitFor();
+    assert.equal(await nameBox(page).inputValue(), 'Mine', 'a refused save keeps what was typed');
+    refuse = false;
+    await until(() => sheetButton(page, 'Save').isEnabled(), { message: 'the form to be ready again' });
+    await sheetButton(page, 'Save').click();
+    await sheetClosed(page);
+    assert.equal((await savedSearches(profileId)).find(({ name }) => name === 'Mine').sources, null, 'every source, also later ones');
+
+    await page.locator('.savedsearches summary').click();
+    await options('OTHER').click();
+    await sheetButton(page, 'Delete').click();
+    await sheetButton(page, 'Delete OTHER').click();
+    await savedRow(page, 'OTHER').waitFor({ state: 'detached' });
+    assert.deepEqual((await savedSearches(profileId)).map(({ name }) => name), ['Mine', 'Night']);
+  });
+
+  scenario("a saved search names sources that are gone, and is nobody else's", async ({ open, createProfile }) => {
+    const owner = await createProfile('Owner', 'adult');
+    const other = await createProfile('Other', 'kid');
+    const { id } = await saveSearch(owner.id, { name: 'Old', query: 'night', sources: [{ sid: -99, name: 'Attic NAS' }, { sid: TIDAL, name: 'Tidal' }] });
+    const { page } = await open(`/music/search?saved=${id}`, { profileId: owner.id });
+    await page.getByText('Not searched, because it is not available now: Attic NAS').waitFor();
+    await finished(page);
+    assert.ok((await titles(page, TIDAL)).includes('Night Bus'));
+    await upArrow(page).click();
+    await assertAt(page, '/music', { level: 'Music' });
+
+    for (const [address, profileId] of [[`/music/search?saved=${id}`, other.id], ['/music/search?saved=nonsense', owner.id]]) {
+      const { page: refused, requests } = await open(address, { profileId });
+      await refused.locator('.toast', { hasText: 'That saved search no longer exists' }).waitFor();
+      await assertAt(refused, '/music/search', { level: 'Search songs' });
+      assert.equal(await savedRow(refused, 'Old').count(), profileId === owner.id ? 1 : 0);
+      assert.deepEqual(searches(requests), []);
+      await upArrow(refused).click();
+      await assertAt(refused, '/music', { level: 'Music' });
+    }
   });
 });
 

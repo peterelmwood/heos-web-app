@@ -144,7 +144,20 @@ function buildLibrary() {
 
 export const library = buildLibrary();
 
-const trackByMid = new Map(library.tracks.map((track) => [track.mid, track]));
+/** Songs Amazon Music offers in its own playlists, and that are not in the user's library. */
+export const catalogueTracks = ['Stadium Lights', 'Night Parade', 'Borrowed Anthem'].map((title, index) => ({
+  mid: `catalogue:${index + 1}`,
+  title,
+  artist: 'The Chart Toppers',
+  album: 'Everyone Knows These',
+  albumId: 'catalogue:album',
+  genre: 'Pop',
+  track: index + 1,
+  duration: 180_000,
+  image: art('Everyone Knows These'),
+}));
+
+const trackByMid = new Map([...library.tracks, ...catalogueTracks].map((track) => [track.mid, track]));
 export const findTrack = (mid) => trackByMid.get(mid);
 
 export const playlists = [
@@ -231,6 +244,14 @@ export const sources = [
     name: 'Amazon Music',
     type: 'music_service',
     image_url: art('Amazon Music'),
+    available: 'true',
+    service_username: 'demo@heos.local',
+  },
+  {
+    sid: SOURCE_IDS.TIDAL,
+    name: 'Tidal',
+    type: 'music_service',
+    image_url: art('Tidal'),
     available: 'true',
     service_username: 'demo@heos.local',
   },

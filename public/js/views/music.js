@@ -2,7 +2,8 @@
  * The Music tab — the HEOS app's music selection flow.
  *
  * A navigation stack of browse levels: sources → containers → tracks, with
- * per-source search, paging, and the "…" action sheet on every row.
+ * per-source search, paging, and the "…" action sheet on every row. "Search
+ * songs" opens a level of its own kind, whose content is in `search.js`.
  *
  * Every level has its own history entry. This view reports the levels the user
  * opens through `nav`, and `app.js` calls `showPath` when Back or Forward
@@ -15,10 +16,13 @@ import { icon } from '../icons.js';
 import { checkStreamUrl } from '../checks.js';
 import { chooseRoom, describeType, openItemActions, playItem } from '../actions.js';
 import { showFormSheet } from '../components/form-sheet.js';
-import { attempt } from '../components/toast.js';
-import { createLevelCache, newLevelId, restoreLevel } from '../levels.js';
+import { itemRow, markNowPlaying, rememberRow } from '../components/item-row.js';
+import { attempt, toast } from '../components/toast.js';
+import { findMatch } from '../match.js';
+import { createLevelCache, newLevelId, restoreLevel, searchLevel } from '../levels.js';
 import { openProfilePicker } from '../profiles.js';
 import { currentProfile, isKidProfile, setTab, state, store, targetPlayer } from '../store.js';
+import { SearchScreen } from './search.js';
 
 const PAGE_SIZE = 100;
 const FAVORITES_SID = 1028;
@@ -44,16 +48,20 @@ export class MusicView {
     /** @type {Array<object>} navigation stack; index 0 is the source list */
     this.stack = [this.root];
     /** Levels opened so far, so that returning to one does not load it again. */
-    this.levels = createLevelCache();
+    this.levels = createLevelCache(undefined, (level) => level.screen?.stop());
     /** Whether this tab is on screen. Its scroll position cannot be read while it is hidden. */
     this.active = false;
     this.rowNodes = new Map();
+    /** Counts changes to the sources, so that a search level can tell whether its own list is out of date. */
+    this.sourcesVersion = 0;
 
     store.on('sources', () => {
+      this.sourcesVersion += 1;
       this.root.loading = false;
       this.root.error = null;
       const level = this.current();
       if (level === this.root) this.render();
+      else if (this.active && level.kind === 'search') void this.load(level);
       // The system answers again: open what could not be opened before.
       else if (this.active && level.error && !level.loaded && !level.loading) void this.load(level);
     });
@@ -119,10 +127,12 @@ export class MusicView {
     }
     this.render();
     this.body.scrollTop = level.scrollTop;
+    // Another device may have saved or deleted one.
+    if (level.kind === 'search') void level.screen.loadSaved();
 
     if (level === this.root) {
       if (!state.sources.length) await this.loadSources();
-    } else if (!level.loaded) {
+    } else if (level.kind === 'search' ? level.sourcesVersion !== this.sourcesVersion : !level.loaded) {
       if (!level.loading) await this.load(level);
     } else {
       await this.reloadChecking();
@@ -135,8 +145,14 @@ export class MusicView {
   }
 
   /** Display the level an address names when nothing else is known about it. */
-  showAddress({ sid, cid }) {
-    return this.show([this.root, { kind: 'address', id: newLevelId(), title: 'Music', sid, cid, items: [], loading: false, loaded: false, scrollTop: 0 }]);
+  async showAddress({ sid, cid, search, saved }) {
+    if (search) {
+      const shown = this.show([this.root, searchLevel(saved)]);
+      this.nav.resolved(this.stack);
+      await shown;
+      return;
+    }
+    await this.show([this.root, { kind: 'address', id: newLevelId(), title: 'Music', sid, cid, items: [], loading: false, loaded: false, scrollTop: 0 }]);
   }
 
   /** Work out which levels lead to an address, then display it as if the user had opened them. */
@@ -193,6 +209,17 @@ export class MusicView {
     return null;
   }
 
+  /** A saved search that was deleted, or that belongs to someone else. Show the search screen in its place. */
+  savedSearchMissing(level) {
+    // On return, it will be found to be missing again.
+    if (!this.active || this.current() !== level) return;
+    const above = this.stack.slice(0, -1);
+    const stack = above.at(-1).kind === 'search' ? above : [...above, searchLevel()];
+    toast('That saved search no longer exists', { error: true });
+    void this.show(stack);
+    this.nav.resolved(stack);
+  }
+
   async open(level) {
     const shown = this.show([...this.stack, level]);
     this.nav.opened(this.stack);
@@ -223,6 +250,11 @@ export class MusicView {
   async load(level, { append = false } = {}) {
     if (level.kind === 'address') {
       await this.resolve(level);
+      return;
+    }
+    if (level.kind === 'search') {
+      level.sourcesVersion = this.sourcesVersion;
+      await level.screen.loadSources();
       return;
     }
     level.loading = true;
@@ -265,6 +297,7 @@ export class MusicView {
   async reloadChecking() {
     if (!isKidProfile()) return;
     const level = this.current();
+    level.screen?.recheck();
     if (level.kind !== 'browse' || level.loading || level.searching) return;
     const epoch = state.profileEpoch;
     const apply = () => {
@@ -369,8 +402,27 @@ export class MusicView {
     this.renderHeader();
     this.rowNodes = new Map();
     const level = this.current();
-    fill(this.body, level.kind === 'sources' ? this.renderSources() : this.renderBrowse(level));
+    if (level.kind === 'search') this.renderSearch(level);
+    else fill(this.body, level.kind === 'sources' ? this.renderSources() : this.renderBrowse(level));
     this.applyNowPlaying();
+  }
+
+  /** The screen updates itself. It stays the same for as long as its level is remembered. */
+  renderSearch(level) {
+    level.screen ??= new SearchScreen({
+      savedId: level.savedId,
+      onRows: () => {
+        if (this.current() === level) this.applyNowPlaying();
+      },
+      onOpen: (id) => this.open(searchLevel(id)),
+      onName: (name) => {
+        level.title = name;
+        if (this.current() === level) this.renderHeader();
+      },
+      onMissing: () => this.savedSearchMissing(level),
+    });
+    const { element } = level.screen;
+    if (this.body.firstChild !== element) fill(this.body, element);
   }
 
   renderHeader() {
@@ -421,6 +473,17 @@ export class MusicView {
     const services = state.sources.filter((source) => source.type === 'music_service');
 
     return [
+      h(
+        'div.rows',
+        null,
+        h(
+          'button.row',
+          { type: 'button', onclick: () => this.open(searchLevel()) },
+          h('span.row__art.row__art--icon', null, icon('search')),
+          h('div.row__body', null, h('div.row__title', null, 'Search songs'), h('div.row__sub', null, 'All your music at once')),
+          h('span.row__meta', null, icon('chevron')),
+        ),
+      ),
       local.length ? h('div.section-title', null, 'On this system') : null,
       h('div.rows', null, local.map((source) => this.sourceRow(source))),
       services.length ? h('div.section-title', null, 'Music services') : null,
@@ -649,107 +712,25 @@ export class MusicView {
 
   /** @param {string|null} [query] set for search results: badge the type and highlight the match */
   itemRow(item, level, index, query = null) {
-    const isContainer = item.container;
-    const isFavorite = level.sid === FAVORITES_SID;
-    const context = {
-      containerCid: level.cid,
-      isFavorite,
-      onChanged: () => this.load(level),
-    };
-
-    const activate = () => {
-      if (isContainer) return this.openContainer(item, level);
-      if (item.playable) return playItem(item, 'PLAY_NOW', context);
-      return undefined;
-    };
-
-    const row = h(
-      'div.row',
-      { role: 'button', tabindex: '0' },
-      index ? h('span.row__index', null, index) : artwork(item.image, item.name, `row__art${item.type === 'artist' ? ' row__art--round' : ''}`, item.name),
-      (() => {
-        let subtitle = subtitleFor(item, level);
-        let title = item.name;
-        if (query) {
-          title = highlight(item.name, query) ?? item.name;
-          const subMatch = subtitle ? highlight(subtitle, query) : null;
-          if (subMatch) subtitle = subMatch;
-          else if (title === item.name && item.matchedBy?.length) {
-            // The service matched on something it doesn't show (fuzzy or metadata).
-            subtitle = [subtitle, `Matched ${item.matchedBy.join(', ').toLowerCase()}`].filter(Boolean).join(' · ');
-          }
-        }
-        return h(
-          'div.row__body',
-          null,
-          h('div.row__title', null, title),
-          subtitle ? h('div.row__sub', null, subtitle) : null,
-        );
-      })(),
-      h(
-        'span.row__meta',
-        null,
-        query ? h('span.row__badge', null, describeType(item.type) || item.matchedBy?.[0] || 'Item') : null,
-        !isKidProfile() && item.rating === 'explicit'
-          ? h('span.row__badge.row__badge--explicit', { title: 'Explicit' }, 'E')
-          : null,
-        !isKidProfile() && item.rating === 'unknown'
-          ? h('span.row__badge', { title: 'Rating unknown' }, '?')
-          : null,
-        h('span', { class: 'row__eq' }),
-        isContainer ? icon('chevron') : null,
-        item.playable || (isContainer && item.cid)
-          ? h(
-              'button.iconbtn',
-              {
-                type: 'button',
-                'aria-label': `Options for ${item.name}`,
-                onclick: (event) => {
-                  event.stopPropagation();
-                  openItemActions(item, context);
-                },
-              },
-              icon('more'),
-            )
-          : null,
-      ),
-    );
-
-    row.addEventListener('click', activate);
-    row.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        activate();
-      }
+    const row = itemRow(item, {
+      container: level.container,
+      context: {
+        containerCid: level.cid,
+        isFavorite: level.sid === FAVORITES_SID,
+        onChanged: () => this.load(level),
+      },
+      index,
+      query,
+      badge: Boolean(query),
+      onOpen: () => this.openContainer(item, level),
     });
-
-    if (item.mid) {
-      const list = this.rowNodes.get(item.mid) ?? [];
-      list.push(row);
-      this.rowNodes.set(item.mid, list);
-    }
+    rememberRow(this.rowNodes, item, row);
     return row;
   }
 
   /** Mark the row matching the target room's current track. */
   applyNowPlaying() {
-    const player = targetPlayer();
-    const mid = player?.nowPlaying?.mid;
-    for (const [key, rows] of this.rowNodes) {
-      const active = Boolean(mid) && key === mid;
-      for (const row of rows) {
-        row.classList.toggle('row--active', active);
-        const slot = row.querySelector('.row__eq');
-        if (!slot) continue;
-        if (active) {
-          slot.className = `row__eq equalizer${player.state === 'play' ? '' : ' equalizer--paused'}`;
-          if (!slot.childElementCount) slot.append(h('i'), h('i'), h('i'));
-        } else {
-          slot.className = 'row__eq';
-          slot.replaceChildren();
-        }
-      }
-    }
+    markNowPlaying(this.current().screen?.rowNodes ?? this.rowNodes, targetPlayer());
   }
 
   promptForUrl() {
@@ -789,58 +770,6 @@ function containerLevel(item, parent) {
     subtitle: item.artist ?? describeType(item.type),
     container: item,
   });
-}
-
-/**
- * Row subtitle, minus whatever context the current level already provides —
- * inside an album every track would otherwise repeat "Artist — Album".
- */
-function subtitleFor(item, level) {
-  const container = level?.container;
-  if (item.type === 'song') {
-    const parts = [];
-    if (item.artist && item.artist !== container?.artist) parts.push(item.artist);
-    if (item.album && container?.type !== 'album') parts.push(item.album);
-    return parts.join(' — ');
-  }
-  if (item.type === 'station') return item.artist || 'Station';
-  if (item.type === 'album') return item.artist || 'Album';
-  return describeType(item.type);
-}
-
-/** Lowercased letters and digits only, so "boogieman" matches "Boogie Man" and "Beyoncé" matches "beyonce". */
-function fold(text) {
-  return text.normalize('NFD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-}
-
-/**
- * Where `query` occurs in `text`, ignoring case, spacing, punctuation and
- * accents. Returns `[start, end)` offsets into the original text, or null.
- */
-function findMatch(text, query) {
-  const needle = fold(query ?? '');
-  if (!text || !needle) return null;
-  let folded = '';
-  const offsets = [];
-  let offset = 0;
-  for (const char of text) {
-    const piece = fold(char);
-    for (let i = 0; i < piece.length; i += 1) offsets.push(offset);
-    folded += piece;
-    offset += char.length;
-  }
-  const at = folded.indexOf(needle);
-  if (at === -1) return null;
-  const last = offsets[at + needle.length - 1];
-  return [offsets[at], last + String.fromCodePoint(text.codePointAt(last)).length];
-}
-
-/** `text` with the matched span wrapped in <mark>, or null when it doesn't match. */
-function highlight(text, query) {
-  const match = findMatch(text, query);
-  if (!match) return null;
-  const [start, end] = match;
-  return [text.slice(0, start), h('mark.match', null, text.slice(start, end)), text.slice(end)];
 }
 
 /** Results whose title contains the query first; otherwise keep the service's order. */

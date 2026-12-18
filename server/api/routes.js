@@ -10,11 +10,11 @@ import { Router } from 'express';
 import { manager } from '../heos/manager.js';
 import { renderArt } from './art.js';
 import { ADD_CRITERIA, SOURCE_IDS } from '../heos/protocol.js';
-import { content } from '../content/index.js';
+import { content, songSearch } from '../content/index.js';
 import { isKid } from './profiles.js';
 import { KID_PLAY_WAIT_MS, checkWithin, playForKid, presentList } from './kids.js';
 // Shared with the browser's forms, so the two cannot disagree about what is valid.
-import { checkEmail, checkHost, checkNotBlank, checkStreamUrl } from '../../public/js/checks.js';
+import { checkEmail, checkHost, checkNotBlank, checkSearchQuery, checkStreamUrl } from '../../public/js/checks.js';
 
 const asInt = (value, fallback) => {
   const parsed = Number.parseInt(value, 10);
@@ -207,6 +207,7 @@ export function createApiRouter() {
     const { name } = req.body ?? {};
     if (refuse(res, checkNotBlank(name))) return;
     await manager.require().saveQueue(pid, name.trim());
+    songSearch.forget(SOURCE_IDS.PLAYLISTS);
     res.json({ ok: true });
   }));
 
@@ -238,17 +239,16 @@ export function createApiRouter() {
   }));
 
   router.get('/search', route(async (req, res) => {
-    const { sid, q, scid } = req.query;
-    if (!sid || !q) {
-      res.status(400).json({ error: 'sid and q are required' });
-      return;
-    }
+    const { sid, scid } = req.query;
+    if (refuse(res, sid ? checkSearchQuery(req.query.q) : 'sid is required')) return;
+    const q = req.query.q.trim();
     const client = manager.require();
     const start = asInt(req.query.start, 0);
     // Without a criteria, search all of them (the UI's "All" option).
     const result = scid
       ? await client.search({ sid, query: q, scid, start, count: asInt(req.query.count, 50) })
       : await client.searchAll({ sid, query: q, start, count: asInt(req.query.count, 25) });
+    songSearch.remember(result.items);
     res.json(presentList(result, { kid: isKid(req), content, raw: true }));
   }));
 
@@ -262,7 +262,7 @@ export function createApiRouter() {
     const client = manager.require();
 
     if (isKid(req)) {
-      res.json(await playForKid({ client, content, body: req.body, waitMs: kidPlayWaitMs() }));
+      res.json(await playForKid({ client, content, known: (song) => songSearch.known(song), body: req.body, waitMs: kidPlayWaitMs() }));
       return;
     }
 
@@ -307,11 +307,13 @@ export function createApiRouter() {
     const { sid = SOURCE_IDS.PLAYLISTS, cid, name } = req.body ?? {};
     if (refuse(res, checkNotBlank(name))) return;
     await manager.require().renamePlaylist({ sid, cid, name: name.trim() });
+    songSearch.forget(SOURCE_IDS.PLAYLISTS);
     res.json({ ok: true });
   }));
 
   router.delete('/playlists/:cid', route(async (req, res) => {
     await manager.require().deletePlaylist({ sid: req.query.sid ?? SOURCE_IDS.PLAYLISTS, cid: req.params.cid });
+    songSearch.forget(SOURCE_IDS.PLAYLISTS);
     res.json({ ok: true });
   }));
 
